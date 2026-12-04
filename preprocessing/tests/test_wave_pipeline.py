@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from wave_pipeline import configuration  # noqa: E402
+from wave_pipeline import configuration, feature_count_commands, feature_strands  # noqa: E402
 
 
 class WavePipelineTests(unittest.TestCase):
@@ -18,8 +18,11 @@ class WavePipelineTests(unittest.TestCase):
         self.read1 = self.root / "read1.fastq"
         self.read2 = self.root / "read2.fastq"
         self.gene_map = self.root / "gene_map.tsv"
+        self.annotation = self.root / "genes.gtf"
         self.index = self.root / "reference.wav2"
-        for path in (self.read1, self.read2, self.gene_map, self.index):
+        for path in (
+            self.read1, self.read2, self.gene_map, self.annotation, self.index
+        ):
             path.write_text("fixture\n", encoding="utf-8")
 
     def tearDown(self):
@@ -31,6 +34,7 @@ class WavePipelineTests(unittest.TestCase):
             read1=self.read1,
             read2=self.read2,
             gene_map=self.gene_map,
+            annotation=self.annotation,
             index=self.index,
             output_dir=self.root / "output",
             threads=8,
@@ -75,6 +79,46 @@ class WavePipelineTests(unittest.TestCase):
             configuration(self.args(hydra_slurm="str-c[10-11]"))
         with self.assertRaisesRegex(ValueError, "only be used with --hydra-slurm"):
             configuration(self.args(hydra_cpus=8))
+
+    def test_cleaver_x_counts_each_mate_with_rf_strandedness(self):
+        args = self.args()
+        _, _, mates = configuration(args)
+        commands = dict(feature_count_commands(args, mates, self.root / "output"))
+
+        self.assertEqual(set(commands), {"read1", "read2"})
+        self.assertEqual(
+            commands["read1"][commands["read1"].index("--stranded") + 1], "2"
+        )
+        self.assertEqual(
+            commands["read2"][commands["read2"].index("--stranded") + 1], "1"
+        )
+        self.assertIn("cleaver-x", commands["read1"])
+        self.assertIn(str(self.annotation.resolve()), commands["read1"])
+        self.assertTrue(
+            any(arg.endswith("feature_counts.read1.tsv") for arg in commands["read1"])
+        )
+        self.assertTrue(
+            any(arg.endswith("feature_counts.read2.tsv") for arg in commands["read2"])
+        )
+
+    def test_cleaver_x_strand_mapping_for_fr_and_unstranded_libraries(self):
+        args = self.args()
+        args.strandedness = "FR"
+        _, _, paired_mates = configuration(args)
+        self.assertEqual(feature_strands(args, paired_mates), {"read1": 1, "read2": 2})
+
+        args.strandedness = "unstranded"
+        self.assertEqual(feature_strands(args, paired_mates), {"read1": 0, "read2": 0})
+
+    def test_cleaver_x_strand_mapping_for_single_end_reads(self):
+        args = self.args()
+        args.read2 = None
+        args.strandedness = "F"
+        _, _, mates = configuration(args)
+        self.assertEqual(feature_strands(args, mates), {"read1": 1})
+
+        args.strandedness = "R"
+        self.assertEqual(feature_strands(args, mates), {"read1": 2})
 
 
 if __name__ == "__main__":
