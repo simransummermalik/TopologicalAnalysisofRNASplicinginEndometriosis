@@ -55,11 +55,15 @@ def count_junctions(
     min_anchor: int,
     min_unique: int,
     exclude_duplicates: bool = False,
+    uniqueness_tag: str = "NH",
+    uniqueness_policy: str | None = None,
 ):
     if not sample_id or any(char in sample_id for char in "\t\r\n"):
         raise ValueError("sample_id must be nonempty and contain no tab or newline")
     if min_anchor < 1 or min_unique < 1:
         raise ValueError("min-anchor and min-unique must both be positive")
+    if uniqueness_tag not in {"NH", "ZU"}:
+        raise ValueError("uniqueness-tag must be NH or ZU")
     mapping = load_gene_map(gene_map_path)
     stats = Counter()
     ambiguous_target_multiplicity = Counter()
@@ -90,20 +94,24 @@ def count_junctions(
         tags = {}
         for tag in fields[11:]:
             parts = tag.split(":", 2)
-            if len(parts) == 3 and parts[0] in {"NH", "XS"}:
+            if len(parts) == 3 and parts[0] in {"NH", "ZU", "XS", "ZP"}:
                 if parts[0] in tags:
                     raise ValueError(
                         f"SAM line {line_number}: duplicate {parts[0]} tag"
                     )
                 tags[parts[0]] = (parts[1], parts[2])
-        if tags.get("NH") != ("i", "1"):
-            stats["nonunique_or_missing_NH_records"] += 1
+        if tags.get(uniqueness_tag) != ("i", "1"):
+            stats[f"nonunique_or_missing_{uniqueness_tag}_records"] += 1
             continue
         strand = {("A", "+"): "1", ("A", "-"): "2"}.get(tags.get("XS"))
         if strand is None:
             stats["unknown_transcript_strand_records"] += 1
             continue
-        add_record(orientation, flag, tags["XS"][1])
+        mate = tags.get("ZP", (None, None))[1]
+        if mate not in {None, "read1", "read2"}:
+            stats["invalid_mate_tag_records"] += 1
+            continue
+        add_record(orientation, flag, tags["XS"][1], mate)
         try:
             intervals = skipped_intervals(position, fields[5], min_anchor)
         except ValueError as error:
@@ -173,13 +181,21 @@ def count_junctions(
             )
         },
     }
-    stats["strand_orientation"] = summarize(orientation)
+    strand_summary = summarize(orientation)
+    strand_summary["unit"] = (
+        "primary, uniquely eligible spliced alignments with XS transcript strand; "
+        f"uniqueness selected by {uniqueness_tag}:i:1"
+    )
+    stats["strand_orientation"] = strand_summary
     return filtered, {
         **dict(stats),
         "sample_id": sample_id,
         "minimum_anchor": min_anchor,
         "minimum_unique_reads": min_unique,
         "count_unit": "primary read alignments",
+        "uniqueness_tag": uniqueness_tag,
+        "uniqueness_policy": uniqueness_policy
+        or ("NH:i:1" if uniqueness_tag == "NH" else "ZU:i:1 supplied by aligner adapter"),
         "exclude_duplicates": exclude_duplicates,
     }
 
@@ -193,6 +209,8 @@ def convert_sam(
     min_anchor: int,
     min_unique: int,
     exclude_duplicates=False,
+    uniqueness_tag="NH",
+    uniqueness_policy=None,
 ):
     with sam_path.open(encoding="utf-8") as handle:
         return convert_lines(
@@ -204,6 +222,8 @@ def convert_sam(
             min_anchor,
             min_unique,
             exclude_duplicates,
+            uniqueness_tag,
+            uniqueness_policy,
         )
 
 
@@ -216,19 +236,28 @@ def convert_lines(
     min_anchor,
     min_unique,
     exclude_duplicates=False,
+    uniqueness_tag="NH",
+    uniqueness_policy=None,
 ):
     """Apply the same converter to a file or a supervised SAM stream."""
     if output.exists() or qc.exists():
         raise ValueError("refusing to overwrite junction TSV or QC output")
     counts, stats = count_junctions(
-        lines, gene_map, sample_id, min_anchor, min_unique, exclude_duplicates
+        lines,
+        gene_map,
+        sample_id,
+        min_anchor,
+        min_unique,
+        exclude_duplicates,
+        uniqueness_tag,
+        uniqueness_policy,
     )
     qc.parent.mkdir(parents=True, exist_ok=True)
     with qc.open("x", encoding="utf-8") as handle:
         json.dump(stats, handle, indent=2, sort_keys=True)
     if not counts:
         raise ValueError(
-            f"no uniquely mapped annotated junctions passed; inspect {qc}, SAM NH/XS tags, annotation, anchors, and support thresholds"
+            f"no eligible annotated junctions passed; inspect {qc}, the configured uniqueness and XS tags, annotation, anchors, and support thresholds"
         )
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8", newline="") as handle:
@@ -248,6 +277,8 @@ def main():
     parser.add_argument("--min-anchor", type=int, required=True)
     parser.add_argument("--min-unique", type=int, required=True)
     parser.add_argument("--exclude-duplicates", action="store_true")
+    parser.add_argument("--uniqueness-tag", choices=["NH", "ZU"], default="NH")
+    parser.add_argument("--uniqueness-policy", default=None)
     args = parser.parse_args()
     try:
         converter = convert_lines if args.sam == Path("-") else convert_sam
@@ -260,6 +291,8 @@ def main():
             args.min_anchor,
             args.min_unique,
             args.exclude_duplicates,
+            args.uniqueness_tag,
+            args.uniqueness_policy,
         )
     except (OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)

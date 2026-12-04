@@ -1,4 +1,6 @@
 /target/
+# Private RAW Lab Wave source archive; do not add it to Git or the crate.
+/gitignore/wave-main-2.zip
 /data/raw/
 /references/
 /preprocessing/runs/

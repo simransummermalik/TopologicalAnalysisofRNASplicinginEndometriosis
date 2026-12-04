@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""Run an optional Wave 2.3 splice-aware pilot and emit Splice Girl junctions.
+
+The existing Cleaver/HISAT2 route remains the cohort workflow. Wave 2.3 does
+not accept the project's annotated splice-site file, does not emit NH, maps
+paired mates independently, and refuses HydraMPP in splice mode. This adapter
+keeps those differences explicit and records its Wave-specific candidate rule
+in the QC and run manifest.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator
+
+from hisat2_pipeline import checksum, require_tools, save, versions
+from pipeline_runtime import GIB, interruption_handlers, run_stage
+from sam_junctions import count_junctions
+from strand_orientation import EXPECTED_READ1, review_message, summarize
+from wave_sam_adapter import normalized_records
+
+
+def free_space_budget(args) -> dict:
+    input_bytes = sum(
+        path.stat().st_size for path in (args.read1, args.read2) if path is not None
+    )
+    # The alignment SAM is streamed directly into the junction counter. This
+    # reserves space for cleaning outputs and Wave's bounded splice spill file.
+    multiplier = 3 if not args.skip_cleaning else 2
+    reserve = math.ceil(args.min_free_gb * GIB)
+    parent = args.output_dir.resolve()
+    while not parent.exists():
+        parent = parent.parent
+    if not parent.is_dir():
+        raise ValueError(f"output parent is not a directory: {parent}")
+    available = shutil.disk_usage(parent).free
+    required = input_bytes * multiplier + reserve
+    return {
+        "filesystem_path": str(parent),
+        "input_read_bytes": input_bytes,
+        "output_multiplier": multiplier,
+        "estimated_additional_bytes": input_bytes * multiplier,
+        "reserve_bytes": reserve,
+        "required_free_bytes": required,
+        "available_free_bytes": available,
+        "fits": available >= required,
+        "basis": (
+            "input size times a conservative temporary-output estimate plus reserve; "
+            "SAM is streamed and not retained; estimate is not a guarantee"
+        ),
+    }
+
+
+def require_budget(budget: dict) -> None:
+    if not budget["fits"]:
+        raise ValueError(
+            f"not enough free space on {budget['filesystem_path']}: "
+            f"{budget['available_free_bytes'] / GIB:.2f} GiB available; "
+            f"estimated outputs plus reserve need "
+            f"{budget['required_free_bytes'] / GIB:.2f} GiB"
+        )
+
+
+def configuration(args) -> tuple[Path, list[list[str]], list[tuple[str, Path]]]:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.sample_id):
+        raise ValueError("sample ID must use letters, numbers, dot, hyphen, or underscore")
+    for path in (args.read1, args.gene_map, args.index) + (
+        (args.read2,) if args.read2 else ()
+    ):
+        if not path.is_file() or path.stat().st_size == 0:
+            raise ValueError(f"missing or empty input file: {path}")
+    if args.read2 and args.read1.resolve() == args.read2.resolve():
+        raise ValueError("read1 and read2 must be different files")
+    if args.threads < 1 or args.min_anchor < 1 or args.min_unique < 1:
+        raise ValueError("threads, min-anchor, and min-unique must be positive")
+    if args.secondary_limit < 1:
+        raise ValueError("secondary-limit must be at least 1 for the Wave candidate rule")
+    if args.min_mapq < 0:
+        raise ValueError("min-mapq must be nonnegative")
+    if not math.isfinite(args.min_free_gb) or args.min_free_gb < 0:
+        raise ValueError("min-free-gb must be finite and nonnegative")
+    if args.read2 and args.strandedness not in {"unstranded", "FR", "RF"}:
+        raise ValueError("paired reads require unstranded, FR, or RF strandedness")
+    if not args.read2 and args.strandedness not in {"unstranded", "F", "R"}:
+        raise ValueError("single-end reads require unstranded, F, or R strandedness")
+    output = args.output_dir.resolve()
+    if output.exists():
+        raise ValueError(f"output folder already exists: {output}; choose a new folder")
+
+    clean1 = args.read1.resolve() if args.skip_cleaning else output / "trimmed.R1.fastq.gz"
+    clean2 = (
+        args.read2.resolve() if args.skip_cleaning else output / "trimmed.R2.fastq.gz"
+    ) if args.read2 else None
+    commands = []
+    if not args.skip_cleaning:
+        clean = [
+            "cleaver", "fastp", "-i", str(args.read1.resolve()), "-o", str(clean1),
+            "-j", str(output / "fastp.json"),
+        ]
+        if args.read2:
+            clean.extend(["-I", str(args.read2.resolve()), "-O", str(clean2), "-2"])
+        commands.append(clean)
+
+    mates = [("read1", clean1)]
+    if clean2:
+        mates.append(("read2", clean2))
+    for _, read in mates:
+        commands.append([
+            "wave", "align", "-x", str(args.index.resolve()),
+            "-p", "splice:sr", "-N", str(args.secondary_limit),
+            "-t", str(args.threads), "--tmp-dir", str(output), str(read),
+        ])
+    return output, commands, mates
+
+
+def print_plan(args, commands, budget) -> None:
+    offset = 0
+    if not args.skip_cleaning:
+        print("[clean] " + shlex.join(commands[0]))
+        offset = 1
+    for mate, command in zip(("read1", "read2") if args.read2 else ("read1",), commands[offset:]):
+        print(f"[wave_{mate}; SAM streams into junction counter] " + shlex.join(command))
+    print(
+        "[junctions] Wave primary records with no reported secondary and "
+        f"MAPQ >= {args.min_mapq}; Wave-specific rule, not equivalent to NH:i:1"
+    )
+    print(
+        f"# Disk preflight: {budget['available_free_bytes'] / GIB:.2f} GiB available; "
+        f"{budget['required_free_bytes'] / GIB:.2f} GiB estimated including reserve; "
+        f"{'fits' if budget['fits'] else 'INSUFFICIENT'}"
+    )
+    print("# HydraMPP is not used: Wave 2.3 rejects HydraMPP flags in splice mode.")
+
+
+def wave_records(
+    args,
+    output: Path,
+    mates: list[tuple[str, Path]],
+    stages: list[dict],
+    persist,
+    adapter_metrics: dict[str, Counter],
+    reserve_bytes: int,
+) -> Iterator[str]:
+    """Run each mate through Wave and stream normalized SAM into the counter."""
+    for mate, reads in mates:
+        command = [
+            "wave", "align", "-x", str(args.index.resolve()),
+            "-p", "splice:sr", "-N", str(args.secondary_limit),
+            "-t", str(args.threads), "--tmp-dir", str(output), str(reads),
+        ]
+        free = shutil.disk_usage(output).free
+        if free < reserve_bytes:
+            raise ValueError(
+                f"disk reserve reached before Wave {mate}: {free / GIB:.2f} GiB free; "
+                f"reserve {reserve_bytes / GIB:.2f} GiB"
+            )
+        log_path = output / f"wave_{mate}.log"
+        stage = {
+            "name": f"wave_{mate}", "command": command, "status": "running",
+            "started_utc": datetime.now(timezone.utc).isoformat(),
+            "free_bytes_before": free, "log": log_path.name,
+        }
+        stages.append(stage)
+        persist()
+        process = None
+        try:
+            with log_path.open("wb") as log:
+                process = subprocess.Popen(
+                    command, cwd=output, stdout=subprocess.PIPE, stderr=log,
+                    start_new_session=True, text=True, encoding="utf-8",
+                )
+                stage["pid"] = process.pid
+                persist()
+                assert process.stdout is not None
+                yield from normalized_records(
+                    process.stdout, mate, args.min_mapq, adapter_metrics[mate]
+                )
+                process.stdout.close()
+                code = process.wait()
+                stage["return_code"] = code
+                if code:
+                    raise ValueError(
+                        f"Wave {mate} alignment failed with exit code {code}; see {log_path}"
+                    )
+            stage["status"] = "complete"
+        except BaseException as error:
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            stage.update(
+                status="interrupted" if isinstance(error, KeyboardInterrupt) else "failed",
+                error=str(error) or type(error).__name__,
+                return_code=process.poll() if process is not None else None,
+            )
+            raise
+        finally:
+            stage["finished_utc"] = datetime.now(timezone.utc).isoformat()
+            persist()
+
+
+def write_junctions(path: Path, sample_id: str, counts: dict) -> None:
+    with path.open("x", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        writer.writerow(["sample_id", "gene_id", "from", "to", "count"])
+        writer.writerows((sample_id, *edge, count) for edge, count in sorted(counts.items()))
+
+
+def wave_strand_check(stats: dict, strandedness: str) -> dict:
+    if strandedness not in EXPECTED_READ1:
+        return {"status": "not_checked", "strandedness": strandedness}
+    orientation = stats.get("strand_orientation", {})
+    counts = Counter(
+        {
+            key: orientation.get(key, 0)
+            for key in (
+                "read1_sense", "read1_antisense", "read2_sense",
+                "read2_antisense", "unpaired_sense", "unpaired_antisense",
+            )
+        }
+    )
+    return summarize(counts, strandedness)
+
+
+def run(args) -> None:
+    output, commands, mates = configuration(args)
+    budget = free_space_budget(args)
+    if args.command == "plan":
+        print_plan(args, commands, budget)
+        return
+    require_budget(budget)
+    tools = ["wave"] + ([] if args.skip_cleaning else ["cleaver"])
+    require_tools(tools)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.mkdir()
+
+    stages: list[dict] = []
+    record = {
+        "pipeline": "Splice Girl optional Wave 2.3 splice-aware pilot",
+        "status": "running",
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "commands": commands,
+        "disk_preflight": budget,
+        "inputs": [],
+        "stages": stages,
+        "settings": {
+            "sample_id": args.sample_id,
+            "strandedness": args.strandedness,
+            "minimum_anchor": args.min_anchor,
+            "minimum_junction_support": args.min_unique,
+            "cleaning_skipped": args.skip_cleaning,
+            "aligner_preset": "splice:sr",
+            "maximum_reported_secondary_alignments": args.secondary_limit,
+            "minimum_mapq": args.min_mapq,
+            "uniqueness_policy": (
+                "Wave primary with no secondary emitted within the configured "
+                "secondary limit and MAPQ at or above the configured threshold; "
+                "not exhaustive uniqueness and not equivalent to HISAT2 NH:i:1"
+            ),
+            "known_splice_annotation_passed_to_aligner": False,
+            "alignment_sam_retained": False,
+            "hydrampp": {
+                "used": False,
+                "reason": "Wave 2.3 explicitly rejects HydraMPP when splice mode is enabled",
+            },
+            "count_unit": "primary read alignments",
+        },
+        "tools": {},
+    }
+    manifest = output / "run_manifest.json"
+    save(manifest, record)
+    persist = lambda: save(manifest, record)
+    try:
+        record["tools"] = versions(tools)
+        read_paths = [args.read1, *([args.read2] if args.read2 else [])]
+        record["inputs"] = [
+            checksum(path) for path in [*read_paths, args.gene_map, args.index]
+        ]
+        if not args.skip_cleaning:
+            run_stage(
+                "clean", [commands[0]], output, budget["reserve_bytes"], stages, persist
+            )
+
+        metrics = {mate: Counter() for mate, _ in mates}
+        records = wave_records(
+            args, output, mates, stages, persist, metrics, budget["reserve_bytes"]
+        )
+        try:
+            counts, stats = count_junctions(
+                records,
+                args.gene_map,
+                args.sample_id,
+                args.min_anchor,
+                args.min_unique,
+                args.exclude_duplicates,
+                uniqueness_tag="ZU",
+                uniqueness_policy=(
+                    "Wave-specific: no secondary record emitted for the query at "
+                    f"-N {args.secondary_limit}, and primary MAPQ >= {args.min_mapq}; "
+                    "not exhaustive uniqueness and not equivalent to NH:i:1"
+                ),
+            )
+        finally:
+            records.close()
+
+        stats["aligner"] = "Wave"
+        stats["aligner_version"] = record["tools"]["wave"]["version_output"]
+        stats["wave_candidate_filter"] = {
+            mate: dict(counts) for mate, counts in metrics.items()
+        }
+        stats["known_splice_annotation_passed_to_aligner"] = False
+        stats["hydrampp_used"] = False
+        stats["strand_orientation"] = dict(stats["strand_orientation"])
+        record["strand_check"] = wave_strand_check(stats, args.strandedness)
+        if record["strand_check"]["status"] in {"hold_for_review", "no_read1_records"}:
+            print(
+                "WARNING: strand check did not pass; this Wave sample should be held "
+                f"for review ({review_message(record['strand_check'])}).",
+                file=sys.stderr,
+            )
+
+        qc_path = output / "junction_qc.json"
+        with qc_path.open("x", encoding="utf-8") as handle:
+            json.dump(stats, handle, indent=2, sort_keys=True)
+        if not counts:
+            raise ValueError(
+                f"no eligible annotated junctions passed; inspect {qc_path}, the "
+                "Wave-specific uniqueness policy, XS tags, annotation and anchor settings"
+            )
+        junctions = output / "junctions.tsv"
+        write_junctions(junctions, args.sample_id, counts)
+        record["outputs"] = [checksum(junctions), checksum(qc_path)]
+        if not args.skip_cleaning:
+            fastp_qc = output / "fastp.json"
+            if not fastp_qc.is_file() or fastp_qc.stat().st_size == 0:
+                raise ValueError(f"missing Cleaver/fastp QC output: {fastp_qc}")
+            record["outputs"].append(checksum(fastp_qc))
+        record["strand_check"] = wave_strand_check(stats, args.strandedness)
+        record["status"] = "complete"
+    except BaseException as error:
+        record.update(
+            status="interrupted" if isinstance(error, KeyboardInterrupt) else "failed",
+            error=str(error) or type(error).__name__,
+            retained_files=sorted(
+                path.name for path in output.iterdir() if path.is_file() and path != manifest
+            ),
+        )
+        raise
+    finally:
+        save(manifest, record)
+    print(f"Splice Girl Wave junction input: {output / 'junctions.tsv'}")
+
+
+def build_index(args) -> None:
+    if not args.reference.is_file() or args.reference.stat().st_size == 0:
+        raise ValueError(f"missing or empty reference FASTA: {args.reference}")
+    if args.threads < 1:
+        raise ValueError("threads must be positive")
+    output = args.output.resolve()
+    log_path = output.with_suffix(output.suffix + ".index.log")
+    manifest = output.with_suffix(output.suffix + ".manifest.json")
+    if output.exists() or manifest.exists() or log_path.exists():
+        raise ValueError("Wave index output already exists; choose a new output filename")
+    command = [
+        "wave", "index", "-r", str(args.reference.resolve()),
+        "-o", str(output), "-t", str(args.threads),
+    ]
+    if args.command == "plan-index":
+        print(shlex.join(command))
+        return
+    require_tools(["wave"])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "pipeline": "Splice Girl Wave 2.3 reference index preparation",
+        "status": "running",
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "command": command,
+        "input": checksum(args.reference),
+        "tools": versions(["wave"]),
+    }
+    save(manifest, record)
+    try:
+        with log_path.open("wb") as log:
+            subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+        if not output.is_file() or not output.stat().st_size:
+            raise ValueError(f"Wave did not create a nonempty index: {output}")
+        record["output"] = checksum(output)
+        record["status"] = "complete"
+    except BaseException as error:
+        record.update(
+            status="interrupted" if isinstance(error, KeyboardInterrupt) else "failed",
+            error=str(error) or type(error).__name__,
+        )
+        raise
+    finally:
+        save(manifest, record)
+    print(f"Wave index saved: {output}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    check_parser = sub.add_parser("check", help="check external Wave and Cleaver commands")
+    check_parser.add_argument(
+        "--skip-cleaning", action="store_true",
+        help="check Wave only when the input reads are already cleaned",
+    )
+    for action in ("plan-index", "index"):
+        item = sub.add_parser(action)
+        item.add_argument("--reference", type=Path, required=True)
+        item.add_argument("--output", type=Path, required=True, help="new .wav2 index filename")
+        item.add_argument("--threads", type=int, default=2)
+    for action in ("plan", "run"):
+        item = sub.add_parser(action)
+        item.add_argument("--sample-id", required=True)
+        item.add_argument("--read1", type=Path, required=True)
+        item.add_argument("--read2", type=Path)
+        item.add_argument("--index", type=Path, required=True)
+        item.add_argument("--gene-map", type=Path, required=True)
+        item.add_argument("--output-dir", type=Path, required=True)
+        item.add_argument(
+            "--strandedness", choices=["unstranded", "F", "R", "FR", "RF"], required=True
+        )
+        item.add_argument("--threads", type=int, default=2)
+        item.add_argument("--min-anchor", type=int, default=8)
+        item.add_argument("--min-unique", type=int, default=1)
+        item.add_argument(
+            "--secondary-limit", type=int, default=1,
+            help="Wave -N cap; any emitted secondary makes that query ineligible",
+        )
+        item.add_argument(
+            "--min-mapq", type=int, default=20,
+            help="minimum Wave MAPQ for the Wave-specific candidate rule",
+        )
+        item.add_argument("--skip-cleaning", action="store_true")
+        item.add_argument("--exclude-duplicates", action="store_true")
+        item.add_argument("--min-free-gb", type=float, default=2.0)
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "check":
+            tools = ["wave"] + ([] if args.skip_cleaning else ["cleaver"])
+            require_tools(tools)
+            print(json.dumps(versions(tools), indent=2))
+            print(
+                "HydraMPP splice alignment: unavailable in Wave 2.3; "
+                "the Wave source rejects HydraMPP when splice mode is enabled."
+            )
+        elif args.command in {"plan-index", "index"}:
+            build_index(args)
+        else:
+            with interruption_handlers():
+                run(args)
+    except KeyboardInterrupt as error:
+        print(f"error: Wave preprocessing interrupted: {error}", file=sys.stderr)
+        return 130
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

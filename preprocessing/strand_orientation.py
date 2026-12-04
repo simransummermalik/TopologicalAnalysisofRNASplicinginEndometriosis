@@ -32,11 +32,24 @@ MINIMUM = 0.95
 EXPECTED_READ1 = {"RF": "antisense", "FR": "sense"}
 
 
-def add_record(counts: Counter, flag: int, transcript_strand: str) -> None:
-    """Count one eligible record; transcript_strand is '+' or '-' from XS."""
+def add_record(
+    counts: Counter,
+    flag: int,
+    transcript_strand: str,
+    mate_override: str | None = None,
+) -> None:
+    """Count one eligible record; transcript_strand is '+' or '-' from XS.
+
+    Some aligners map paired FASTQ mates independently and do not set SAM's
+    paired/mate flags. Their adapter may supply the mate identity in a private
+    ``ZP:Z:read1|read2`` tag instead. Standard paired SAM flags remain the
+    default for HISAT2 and other conventional alignments.
+    """
     read_strand = "-" if flag & 16 else "+"
     relation = "sense" if read_strand == transcript_strand else "antisense"
-    if flag & 1 and flag & 64:
+    if mate_override in {"read1", "read2"}:
+        mate = mate_override
+    elif flag & 1 and flag & 64:
         mate = "read1"
     elif flag & 1 and flag & 128:
         mate = "read2"

@@ -5,6 +5,11 @@ It covers reference preparation, single-sample and sequential batch execution,
 junction QC, provenance, and the actual external-tool smoke test. The notes
 below describe the retained **legacy STAR prototype**, not the production adapter.
 
+An [optional Wave 2.3 pilot adapter](WAVE_GUIDE.md) is also available for
+single-sample comparison. It uses a Wave-specific reported-candidate/MAPQ
+policy and is not interchangeable with the HISAT2 cohort method. HydraMPP is
+not usable with Wave splice mode in the supplied 2.3.0 source.
+
 The HISAT2 adapter now offers `--storage-mode stream-bam` to avoid writing a
 large SAM file, plus pre-run disk estimates and interruption logs. See the
 [storage options](HISAT2_GUIDE.md#save-disk-space-with-streaming-bam); the
