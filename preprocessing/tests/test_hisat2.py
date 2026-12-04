@@ -90,7 +90,7 @@ class HisatTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "overwrite"):
             convert_sam(source, self.map, "sample", output, qc, 8, 1)
         missing, failed_qc = self.root / "none.tsv", self.root / "none.json"
-        with self.assertRaisesRegex(ValueError, "no uniquely"):
+        with self.assertRaisesRegex(ValueError, "no eligible annotated junctions"):
             convert_sam(source, self.map, "sample", missing, failed_qc, 8, 2)
         self.assertFalse(missing.exists())
         self.assertEqual(json.loads(failed_qc.read_text())["written_rows"], 0)

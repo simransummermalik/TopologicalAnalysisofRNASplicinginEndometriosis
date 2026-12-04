@@ -10,30 +10,87 @@ counts have been checked against known truth and compared fairly with HISAT2.
 
 ```text
 FASTQ mates
-  -> optional Cleaver/fastp cleaning
+  -> optional Cleaver-X fastp cleaning + JSON QC
   -> Wave 2.3 splice:sr alignment, one mate at a time
-  -> stream Wave SAM records into Splice Girl's annotation/counting code
-  -> junctions.tsv + junction_qc.json + run_manifest.json
+  -> temporary Wave SAM files used by Splice Girl and Cleaver-X
+  -> junctions.tsv + junction_qc.json + per-mate gene counts and summaries
+  -> remove temporary SAM files after both counts finish
 ```
 
-It does not retain the large SAM stream. It records the Wave version, input
-checksums, settings, logs, junction-assignment QC, and the exact uniqueness
-policy in the run manifest and QC file. Wave does not receive the project's
-known-splice-site file; its splice mode uses its own motif and junction-rescue
-logic.
+The run retains cleaned FASTQs and final count outputs, but deletes the large
+temporary SAM files after both counting steps succeed. It records Wave and
+Cleaver-X versions, input checksums, settings, commands, logs,
+junction-assignment QC, and the exact uniqueness policy in the run manifest
+and QC file. Wave does not receive the project's known-splice-site file.
+Without HydraMPP, Wave uses its regular two-pass splice
+mode; with HydraMPP, it uses Wave's single-pass splice mode because the
+two-pass junction-rescue step is not distributed.
 
 ## Before starting
 
-You need a Wave 2.3 `wave` executable, the RAW Lab `cleaver` command if reads
-need cleaning, Python, and a Wave `.wav2` index made from the same GRCh38
+You need a Wave 2.3 `wave` executable, the RAW Lab `cleaver-x` command, Python,
+a matching GTF/GFF annotation, and a Wave `.wav2` index made from the same GRCh38
 reference used for the GENCODE exon map. Wave is not bundled in this repository
 or in the `splice-girl` crates.io package. The private Wave source archive is
 not committed. Build and use Wave only if you have permission to access that
 source and under its own CC BY-NC-4.0 terms.
 
-Cleaver is the RAW Lab read-cleaning tool; it is not this adapter. Install it
-from the authorized Cleaver-X source as described in the
-[HISAT2 guide](HISAT2_GUIDE.md#1-install-and-check-tools).
+Install Cleaver-X with Cargo if it is not already available:
+
+```sh
+cargo install --git https://github.com/raw-lab/cleaver-x --bin cleaver-x
+export PATH="$HOME/.cargo/bin:$PATH"
+cleaver-x doctor
+```
+
+Cleaver-X trims reads and produces gene-level exon counts. Splice Girl still
+produces its separate junction table for graph analysis. The gene count table
+does not feed the Hodge graph calculation.
+
+## Enable Wave splice mode with HydraMPP
+
+The supplied Wave 2.3 source rejects HydraMPP for splice runs. The small patch
+at [`patches/wave-2.3-hydra-single-pass-splice.patch`](patches/wave-2.3-hydra-single-pass-splice.patch)
+allows HydraMPP only with `--single-pass`, and passes the splice settings to
+each worker. It does not distribute Wave's two-pass junction-rescue step. The
+patch changes Wave source; Splice Girl does not include or install Wave, and
+you need permission to use the local Wave source under its CC BY-NC-4.0 terms.
+
+In an authorized Wave 2.3 source checkout, apply and build the patch:
+
+```sh
+patch --dry-run -p1 \
+  < /path/to/TopologicalAnalysisofRNASplicinginEndometriosis/preprocessing/patches/wave-2.3-hydra-single-pass-splice.patch
+patch -p1 \
+  < /path/to/TopologicalAnalysisofRNASplicinginEndometriosis/preprocessing/patches/wave-2.3-hydra-single-pass-splice.patch
+cargo build --release --locked
+export PATH="$PWD/target/release:$PATH"
+wave --version
+```
+
+Use the patched binary from a Slurm allocation with more than one node. The
+Wave guide's HydraMPP Slurm mode starts worker processes on the allocated
+nodes; the reference index must be readable at the same path on every node.
+Splice Girl adds `--single-pass` automatically when `--hydra-slurm` is used:
+
+```sh
+python3 preprocessing/wave_pipeline.py plan \
+  --sample-id SRR36710386 \
+  --read1 /path/to/SRR36710386_1.fastq.gz \
+  --read2 /path/to/SRR36710386_2.fastq.gz \
+  --index references/wave_grch38_v50.wav2 \
+  --gene-map references/hisat2_v50_pilot_nov17/junction_exon_map_shared_site.tsv \
+  --annotation references/gencode_v50/gencode.v50.primary_assembly.annotation.gtf.gz \
+  --output-dir preprocessing/runs/wave-hydra/SRR36710386 \
+  --strandedness RF --threads "$SLURM_CPUS_PER_TASK" \
+  --hydra-slurm "$SLURM_JOB_NODELIST" \
+  --hydra-cpus "$SLURM_CPUS_ON_NODE"
+```
+
+Review the plan, then change `plan` to `run`. The manifest records that
+HydraMPP was used and that Wave's junction-rescue pass was omitted. Compare
+this single-pass result separately from Wave's default two-pass result and
+HISAT2; do not treat them as identical methods.
 
 ## 1. Check the commands
 
@@ -41,9 +98,9 @@ from the authorized Cleaver-X source as described in the
 python3 preprocessing/wave_pipeline.py check
 ```
 
-This checks for `wave` and `cleaver`. If the reads are already cleaned, use
-`python3 preprocessing/wave_pipeline.py check --skip-cleaning` to check Wave
-only; add `--skip-cleaning` to the run command to use the supplied files as-is.
+This checks for `wave` and `cleaver-x`. Cleaver-X remains required when
+`--skip-cleaning` is used because it creates the gene feature counts; that
+option skips only trimming.
 
 ## 2. Build a Wave index once
 
@@ -70,6 +127,7 @@ python3 preprocessing/wave_pipeline.py plan \
   --read2 /path/to/SRR36710386_2.fastq.gz \
   --index references/wave_grch38_v50.wav2 \
   --gene-map references/hisat2_v50_pilot_nov17/junction_exon_map_shared_site.tsv \
+  --annotation references/gencode_v50/gencode.v50.primary_assembly.annotation.gtf.gz \
   --output-dir preprocessing/runs/wave/SRR36710386 \
   --strandedness RF \
   --threads 8
@@ -90,16 +148,33 @@ python3 preprocessing/wave_pipeline.py run \
   --read2 /path/to/SRR36710386_2.fastq.gz \
   --index references/wave_grch38_v50.wav2 \
   --gene-map references/hisat2_v50_pilot_nov17/junction_exon_map_shared_site.tsv \
+  --annotation references/gencode_v50/gencode.v50.primary_assembly.annotation.gtf.gz \
   --output-dir preprocessing/runs/wave/SRR36710386 \
   --strandedness RF \
   --threads 8
 ```
 
 For already cleaned reads, add `--skip-cleaning`. The run writes
-`junctions.tsv`, `junction_qc.json`, a manifest, and one log per Wave mate.
-The junction TSV can be used with Splice Girl's ordinary `validate`,
-`analyze`, or report commands. A completed run is marked `complete` in
-`run_manifest.json`.
+`junctions.tsv`, `junction_qc.json`, `feature_counts.read1.tsv` and its
+assignment summary, plus the corresponding read2 files for paired-end data.
+It also writes a manifest and logs for cleaning, each Wave mate, and feature
+counting. The junction TSV can be used with Splice Girl's ordinary
+`validate`, `analyze`, or report commands. A completed run is marked `complete`
+in `run_manifest.json`.
+
+Cleaver-X counts exon overlaps grouped by `gene_id`, using the same GTF/GFF
+annotation supplied in `--annotation`. It writes a separate count table and
+assignment summary for each Wave mate. The selected `--strandedness` is mapped
+to Cleaver-X's `--stranded` setting for each mate (for example, RF uses reverse
+strand for read1 and forward strand for read2). Wave maps paired mates
+independently and does not write paired-end SAM flags, so these are
+**read-alignment counts**, not fragment counts. Keep that distinction when
+comparing them with tools that count paired fragments. The `.summary` files
+report Cleaver-X's assigned and unassigned categories. Cleaver-X applies its
+own feature-count assignment rules to the raw Wave SAM; it does not use Splice
+Girl's junction-specific “no secondary reported” filter. These counts are a
+complementary gene-level output; Splice Girl's Hodge decomposition uses the
+junction table, not these count tables.
 
 ## Wave uniqueness is a separate rule
 
@@ -119,15 +194,15 @@ Wave and HISAT2 counts are not silently treated as interchangeable. You can
 change the reporting limit or MAPQ cutoff, but those settings need a reviewed
 sensitivity and accuracy comparison before a biological conclusion.
 
-## HydraMPP in this Wave version
+## HydraMPP and splice rescue
 
-Wave's bundled HydraMPP path cannot be used for splice-aware RNA alignment in
-the supplied 2.3.0 source snapshot: its own `cmd_align_hydra` returns an error
-when splice mode is enabled. The adapter deliberately does not pass HydraMPP
-flags. On the university cluster, use Slurm to schedule independent sample
-runs; that is separate from HydraMPP and does not distribute one Wave splice
-alignment across nodes. A future Wave release would need splice-mode HydraMPP
-support before this step can use it.
+HydraMPP distributes read batches. Wave's splice mapper can map each batch in
+single-pass mode, but its two-pass junction database is run-wide and the
+supplied HydraMPP path does not distribute that rescue stage. The compatibility
+patch makes this limitation explicit: HydraMPP with splice mode requires
+`--single-pass`. Short junction-overhang reads that the second pass might
+rescue can therefore differ. Record the mode and validate it against known
+truth before using its counts in a biological comparison.
 
 ## Compare with HISAT2
 

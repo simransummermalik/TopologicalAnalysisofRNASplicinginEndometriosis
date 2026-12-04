@@ -18,15 +18,19 @@ one sample's FASTQ file(s)
 From the repository root, with Cargo and Conda installed:
 
 ```sh
-cargo install --git https://github.com/raw-lab/cleaver-x --bin cleaver
+cargo install --git https://github.com/raw-lab/cleaver-x --bin cleaver-x
+export PATH="$HOME/.cargo/bin:$PATH"
+ln -sf "$HOME/.cargo/bin/cleaver-x" "$HOME/.cargo/bin/cleaver"
+cleaver-x doctor
 conda env create -f preprocessing/environment.yml
 conda activate splice-girl-preprocessing
 python3 preprocessing/hisat2_pipeline.py check
 ```
 
 Install Cleaver-X from the RAW Lab Git repository; the similarly named crate on
-crates.io is a library and does not install the `cleaver` command. The
-environment supplies HISAT2 2.2.3 and samtools. Cleaver must also be on `PATH`.
+crates.io is a library. The installed binary is `cleaver-x`; the symlink above
+provides the `cleaver` command name used by this existing adapter. The
+environment supplies HISAT2 2.2.3 and samtools. Both commands must be on `PATH`.
 This guide does not require Galaxy or download any reads automatically.
 
 ## 2. Test the complete workflow without human data

@@ -1,0 +1,82 @@
+--- a/src/bin/wave/hydra.rs
++++ b/src/bin/wave/hydra.rs
+@@ -32,7 +32,7 @@
+ 
+ /// Task argument: (preset, best_n, occ_frac, min_chain_score, zdrop, max_iter,
+ /// WFA (gap, read) budgets (None = DP gap fill), eqx, bam, rg_id ("" = none),
+-/// names, seqs, quals).
++/// splice, max_intron, names, seqs, quals).
+ type TaskIn = (
+     String,
+     u32,
+@@ -44,6 +44,8 @@
+     bool,
+     bool,
+     String,
++    bool,
++    Option<u32>,
+     Vec<String>,
+     Vec<Vec<u8>>,
+     Vec<Vec<u8>>,
+@@ -63,9 +65,31 @@
+ }
+ 
+ fn task_map(arg: TaskIn) -> TaskOut {
+-    let (preset, best_n, occ, mcs, zd, mi, wfa, eqx, bam, rg, names, seqs, quals) = arg;
++    let (
++        preset,
++        best_n,
++        occ,
++        mcs,
++        zd,
++        mi,
++        wfa,
++        eqx,
++        bam,
++        rg,
++        splice,
++        max_intron,
++        names,
++        seqs,
++        quals,
++    ) = arg;
+     let m = MAPPER.get_or_init(|| {
+         let mut o = MapOpts::preset(&preset).expect("preset validated by host");
++        if splice && !o.splice {
++            o = o.spliced();
++        }
++        if let Some(v) = max_intron {
++            o.sp.max_intron = v.max(o.sp.min_intron);
++        }
+         o.best_n = best_n as usize;
+         if let Some(f) = occ {
+             o.occ_frac = f;
+@@ -92,8 +116,8 @@
+ pub(crate) fn cmd_align_hydra(a: AlignArgs, hcfg: Option<Config>) -> Result<()> {
+     crate::configure_threads(a.map.threads);
+     let opts = a.map.opts()?;
+-    if opts.splice {
+-        anyhow::bail!("splice mode (--splice / splice presets) runs on one node in this version; drop the HydraMPP flags");
++    if opts.splice && !a.map.single_pass {
++        anyhow::bail!("HydraMPP splice mode requires --single-pass; the two-pass junction-rescue stage is not distributed");
+     }
+     load_index(&a.src, a.map.k, a.map.w)?;
+     let hydra = Hydra::new();
+@@ -107,6 +131,8 @@
+     if a.reads.is_empty() {
+         anyhow::bail!("no read files given");
+     }
++    let splice = opts.splice;
++    let max_intron = a.map.max_intron;
+     let m = init_mapper(opts);
+     hydra.init(cfg).map_err(|e| anyhow::anyhow!("HydraMPP init: {e}"))?;
+     let nodes = hydra.nodes().map_err(|e| anyhow::anyhow!("HydraMPP nodes: {e}"))?;
+@@ -153,6 +179,8 @@
+             fmt.eqx,
+             a.bam,
+             fmt.rg.clone().unwrap_or_default(),
++            splice,
++            max_intron,
+             b.names,
+             b.seqs,
+             b.quals,

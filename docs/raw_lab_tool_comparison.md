@@ -1,8 +1,9 @@
 # Comparing Splice Girl with RAW Lab tools
 
-**Status: an optional Wave 2.3 single-sample splice pilot adapter is implemented;
-Wave is not the cohort aligner, and HydraMPP is not available for Wave splice
-mode in this source snapshot.** The Wave source snapshot inspected here is
+**Status: an optional Wave 2.3 single-sample splice pilot adapter and a small
+HydraMPP compatibility patch are implemented. HydraMPP splice runs require
+the patched Wave build and Wave single-pass mode; they are not yet validated on
+the cohort.** The Wave source snapshot inspected here is
 `gitignore/wave-main-2.zip` (Wave 2.3.0, dated December 2, 2026). The archive
 is intentionally kept out of Git and the Splice Girl crate.
 
@@ -11,10 +12,10 @@ is intentionally kept out of Git and the Splice Girl crate.
 | Tool | Job in this project | Current status |
 |---|---|---|
 | **Splice Girl** | Takes a junction table, builds gene-level splice graphs, calculates gradient and cycle components, and writes summaries/reports. | Its analysis starts after junction counting. It does not align FASTQ reads. |
-| **Cleaver / Cleaver-X** | Runs read-processing utilities used by the existing preprocessing path. The current guide calls `cleaver fastp` and `cleaver samtools`; HISAT2 performs the cohort splice-aware alignment. | Cleaver commands are already used by the Cleaver/HISAT2 pipeline. The optional Wave pilot can use Cleaver for trimming; HydraMPP still cannot run Wave's splice mode. |
+| **Cleaver / Cleaver-X** | Runs read-processing utilities used by the existing preprocessing path. The current guide calls `cleaver fastp` and `cleaver samtools`; HISAT2 performs the cohort splice-aware alignment. | Cleaver commands are already used by the Cleaver/HISAT2 pipeline. The optional Wave pilot can use Cleaver for trimming. |
 | **HISAT2** | Maps RNA-seq reads to the human reference and supplies SAM records used by the junction counter. The production configuration also gives HISAT2 known splice sites. | Current alignment path for the project’s real-data workflow. |
 | **Wave 2.3.0** | An alternative read aligner. The optional `preprocessing/wave_pipeline.py` adapter runs its `splice:sr` preset and streams SAM records into Splice Girl's junction counter. | Implemented for single-sample pilots; not validated on the full cohort and not the frozen study method. |
-| **HydraMPP** | Distributes some work across processes or nodes; it is not a read aligner or a splice-event caller. | Not used for Wave splice alignment: Wave 2.3's `cmd_align_hydra` explicitly rejects splice mode. The adapter does not pass Hydra flags. |
+| **HydraMPP** | Distributes Wave read batches across processes or Slurm nodes; it is not a read aligner or a splice-event caller. | The Splice Girl adapter supports Wave's Slurm HydraMPP mode when used with the compatibility-patched Wave 2.3 build. HydraMPP requires Wave `--single-pass`; the global junction-rescue pass is not distributed. This mode still needs real-data validation. |
 | **SpliceLogic** | Finds named alternative-splicing events from transcript sets or differential-transcript-usage results. | A possible downstream comparison after transcript-level quantification/event inputs exist. It cannot consume Splice Girl's junction TSV as if it were a transcript set. |
 
 References: [Cleaver-X](https://github.com/raw-lab/cleaver-x),
@@ -137,13 +138,18 @@ adapter and comparison helper are Splice Girl repository code; they do not
 bundle, install, or execute Wave source automatically. The Wave archive remains
 outside Git and outside the crates.io package.
 
-## HydraMPP limitation and next decision
+## HydraMPP splice mode: implementation boundary
 
-The local Wave 2.3 Hydra implementation has an explicit guard that returns an
-error when splice mode is requested. HydraMPP therefore cannot accelerate the
-Wave RNA splice alignment in this version. Slurm can schedule each sample's
-Wave run as an independent job, but that is not HydraMPP. Supporting HydraMPP
-for this workflow requires Wave itself to implement and validate distributed
-splice-mode mapping. Do not describe HydraMPP as integrated until that support
-exists. See the [Wave pilot guide](../preprocessing/WAVE_GUIDE.md) for usage
-and limits.
+Wave 2.3's original Hydra implementation rejects splice mode. The patch at
+[`preprocessing/patches/wave-2.3-hydra-single-pass-splice.patch`](../preprocessing/patches/wave-2.3-hydra-single-pass-splice.patch)
+enables distributed **single-pass** Wave splice mapping: each worker maps its
+own read batch with Wave's splice-aware mapper, and the host restores input
+order. It also sends the splice flag and maximum-intron setting to the workers.
+The run-wide two-pass junction database and rescue of short junction-overhang
+reads are deliberately not distributed. The Splice Girl adapter therefore
+adds `--single-pass` when HydraMPP Slurm mode is requested and records the
+rescue-pass setting in its manifest. Users need an authorized Wave 2.3 source
+checkout to apply and build this patch; Wave is not bundled in Git or in the
+Splice Girl crate. See the [Wave pilot guide](../preprocessing/WAVE_GUIDE.md)
+for build and run steps. Treat HydraMPP single-pass and Wave's default
+two-pass output as distinct methods until benchmarked against known truth.

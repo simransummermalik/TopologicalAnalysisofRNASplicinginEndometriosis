@@ -6,9 +6,13 @@ junction QC, provenance, and the actual external-tool smoke test. The notes
 below describe the retained **legacy STAR prototype**, not the production adapter.
 
 An [optional Wave 2.3 pilot adapter](WAVE_GUIDE.md) is also available for
-single-sample comparison. It uses a Wave-specific reported-candidate/MAPQ
-policy and is not interchangeable with the HISAT2 cohort method. HydraMPP is
-not usable with Wave splice mode in the supplied 2.3.0 source.
+single-sample comparison. By default it trims with Cleaver-X, writes a
+Splice Girl junction table, and produces Cleaver-X per-mate gene feature
+counts. It uses a Wave-specific reported-candidate/MAPQ policy and is not
+interchangeable with the HISAT2 cohort method. HydraMPP
+Slurm mode is available with the documented Wave 2.3 single-pass compatibility
+patch; that mode skips Wave's two-pass junction rescue and needs separate
+validation.
 
 The HISAT2 adapter now offers `--storage-mode stream-bam` to avoid writing a
 large SAM file, plus pre-run disk estimates and interruption logs. See the
@@ -58,8 +62,17 @@ raw FASTQ
 Install the RAW Lab Cleaver-X command-line tool from its source repository:
 
 ```sh
-cargo install --git https://github.com/raw-lab/cleaver-x --bin cleaver
-cleaver doctor
+cargo install --git https://github.com/raw-lab/cleaver-x --bin cleaver-x
+export PATH="$HOME/.cargo/bin:$PATH"
+cleaver-x doctor
+```
+
+The Wave pilot calls the installed `cleaver-x` command directly. The existing
+HISAT2 and STAR adapters use the older `cleaver` command name, so if you use
+those adapters, add the documented compatibility alias:
+
+```sh
+ln -sf "$HOME/.cargo/bin/cleaver-x" "$HOME/.cargo/bin/cleaver"
 ```
 
 Do not use `cargo install cleaver` by itself: that resolves a different,
@@ -73,7 +86,7 @@ conda env create -f preprocessing/environment.yml
 conda activate splice-girl-preprocessing
 ```
 
-The runner expects `cleaver` and `STAR` on `PATH`. Bowtie2 is required only
+The legacy runner expects `cleaver` and `STAR` on `PATH`. Bowtie2 is required only
 when `--phix-index` is used.
 
 On Apple Silicon, STAR 2.7.11b may complete while reading zero input sequences.

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Run an optional Wave 2.3 splice-aware pilot and emit Splice Girl junctions.
+"""Run Wave 2.3 with Cleaver-X trimming/counting and emit Splice Girl junctions.
 
 The existing Cleaver/HISAT2 route remains the cohort workflow. Wave 2.3 does
-not accept the project's annotated splice-site file, does not emit NH, maps
-paired mates independently, and refuses HydraMPP in splice mode. This adapter
-keeps those differences explicit and records its Wave-specific candidate rule
-in the QC and run manifest.
+not accept the project's annotated splice-site file, does not emit NH, and maps
+paired mates independently. Optional HydraMPP Slurm mapping requires the
+Splice Girl Wave 2.3 single-pass compatibility patch; this adapter records the
+Wave-specific candidate rule and whether splice rescue was used.
 """
 
 from __future__ import annotations
@@ -35,9 +35,9 @@ def free_space_budget(args) -> dict:
     input_bytes = sum(
         path.stat().st_size for path in (args.read1, args.read2) if path is not None
     )
-    # The alignment SAM is streamed directly into the junction counter. This
-    # reserves space for cleaning outputs and Wave's bounded splice spill file.
-    multiplier = 3 if not args.skip_cleaning else 2
+    # Wave SAM files are temporary inputs to both junction and Cleaver-X gene
+    # counting. The estimate covers temporary text alignments plus cleaned reads.
+    multiplier = 13 if not args.skip_cleaning else 12
     reserve = math.ceil(args.min_free_gb * GIB)
     parent = args.output_dir.resolve()
     while not parent.exists():
@@ -56,8 +56,9 @@ def free_space_budget(args) -> dict:
         "available_free_bytes": available,
         "fits": available >= required,
         "basis": (
-            "input size times a conservative temporary-output estimate plus reserve; "
-            "SAM is streamed and not retained; estimate is not a guarantee"
+            "input size times a conservative temporary-SAM and cleaned-read estimate "
+            "plus reserve; SAM files are removed after successful counting; estimate "
+            "is not a guarantee"
         ),
     }
 
@@ -72,6 +73,23 @@ def require_budget(budget: dict) -> None:
         )
 
 
+def wave_align_command(args, output: Path, reads: Path) -> list[str]:
+    command = [
+        "wave", "align", "-x", str(args.index.resolve()),
+        "-p", "splice:sr", "-N", str(args.secondary_limit),
+        "-t", str(args.threads), "--tmp-dir", str(output), str(reads.resolve()),
+    ]
+    if args.hydra_slurm:
+        command.extend(
+            [
+                "--single-pass",
+                "--hydra-slurm", args.hydra_slurm,
+                "--hydra-cpus", str(args.hydra_cpus),
+            ]
+        )
+    return command
+
+
 def configuration(args) -> tuple[Path, list[list[str]], list[tuple[str, Path]]]:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.sample_id):
         raise ValueError("sample ID must use letters, numbers, dot, hyphen, or underscore")
@@ -80,6 +98,9 @@ def configuration(args) -> tuple[Path, list[list[str]], list[tuple[str, Path]]]:
     ):
         if not path.is_file() or path.stat().st_size == 0:
             raise ValueError(f"missing or empty input file: {path}")
+    annotation = getattr(args, "annotation", None)
+    if annotation is not None and (not annotation.is_file() or not annotation.stat().st_size):
+        raise ValueError(f"missing or empty annotation GTF/GFF file: {annotation}")
     if args.read2 and args.read1.resolve() == args.read2.resolve():
         raise ValueError("read1 and read2 must be different files")
     if args.threads < 1 or args.min_anchor < 1 or args.min_unique < 1:
@@ -90,6 +111,13 @@ def configuration(args) -> tuple[Path, list[list[str]], list[tuple[str, Path]]]:
         raise ValueError("min-mapq must be nonnegative")
     if not math.isfinite(args.min_free_gb) or args.min_free_gb < 0:
         raise ValueError("min-free-gb must be finite and nonnegative")
+    if args.hydra_slurm is not None:
+        if not args.hydra_slurm.strip():
+            raise ValueError("hydra-slurm node list must not be empty")
+        if args.hydra_cpus is None or args.hydra_cpus < 1:
+            raise ValueError("--hydra-slurm requires a positive --hydra-cpus value")
+    elif args.hydra_cpus is not None:
+        raise ValueError("--hydra-cpus can only be used with --hydra-slurm")
     if args.read2 and args.strandedness not in {"unstranded", "FR", "RF"}:
         raise ValueError("paired reads require unstranded, FR, or RF strandedness")
     if not args.read2 and args.strandedness not in {"unstranded", "F", "R"}:
@@ -105,7 +133,7 @@ def configuration(args) -> tuple[Path, list[list[str]], list[tuple[str, Path]]]:
     commands = []
     if not args.skip_cleaning:
         clean = [
-            "cleaver", "fastp", "-i", str(args.read1.resolve()), "-o", str(clean1),
+            "cleaver-x", "fastp", "-i", str(args.read1.resolve()), "-o", str(clean1),
             "-j", str(output / "fastp.json"),
         ]
         if args.read2:
@@ -116,11 +144,7 @@ def configuration(args) -> tuple[Path, list[list[str]], list[tuple[str, Path]]]:
     if clean2:
         mates.append(("read2", clean2))
     for _, read in mates:
-        commands.append([
-            "wave", "align", "-x", str(args.index.resolve()),
-            "-p", "splice:sr", "-N", str(args.secondary_limit),
-            "-t", str(args.threads), "--tmp-dir", str(output), str(read),
-        ])
+        commands.append(wave_align_command(args, output, read))
     return output, commands, mates
 
 
@@ -129,8 +153,13 @@ def print_plan(args, commands, budget) -> None:
     if not args.skip_cleaning:
         print("[clean] " + shlex.join(commands[0]))
         offset = 1
-    for mate, command in zip(("read1", "read2") if args.read2 else ("read1",), commands[offset:]):
-        print(f"[wave_{mate}; SAM streams into junction counter] " + shlex.join(command))
+    mates = ("read1", "read2") if args.read2 else ("read1",)
+    for mate, command in zip(mates, commands[offset:]):
+        sam_path = args.output_dir.resolve() / f"{args.sample_id}.{mate}.sam"
+        print(f"[wave_{mate}; temporary SAM for junction + feature counts] " + shlex.join(command))
+        print(f"# Wave SAM output: {sam_path}")
+    for mate, command in feature_count_commands(args, mates, args.output_dir.resolve()):
+        print(f"[feature_counts_{mate}] " + shlex.join(command))
     print(
         "[junctions] Wave primary records with no reported secondary and "
         f"MAPQ >= {args.min_mapq}; Wave-specific rule, not equivalent to NH:i:1"
@@ -140,77 +169,120 @@ def print_plan(args, commands, budget) -> None:
         f"{budget['required_free_bytes'] / GIB:.2f} GiB estimated including reserve; "
         f"{'fits' if budget['fits'] else 'INSUFFICIENT'}"
     )
-    print("# HydraMPP is not used: Wave 2.3 rejects HydraMPP flags in splice mode.")
+    if args.hydra_slurm:
+        print(
+            "# HydraMPP Slurm mode uses Wave single-pass splice mapping; "
+            "the two-pass junction-rescue step is omitted."
+        )
+    else:
+        print("# HydraMPP is off; Wave runs its default two-pass splice mode.")
 
 
-def wave_records(
-    args,
+def run_wave_to_sam(
     output: Path,
-    mates: list[tuple[str, Path]],
+    mate: str,
+    command: list[str],
+    sam_path: Path,
     stages: list[dict],
     persist,
-    adapter_metrics: dict[str, Counter],
     reserve_bytes: int,
-) -> Iterator[str]:
-    """Run each mate through Wave and stream normalized SAM into the counter."""
-    for mate, reads in mates:
-        command = [
-            "wave", "align", "-x", str(args.index.resolve()),
-            "-p", "splice:sr", "-N", str(args.secondary_limit),
-            "-t", str(args.threads), "--tmp-dir", str(output), str(reads),
-        ]
-        free = shutil.disk_usage(output).free
-        if free < reserve_bytes:
-            raise ValueError(
-                f"disk reserve reached before Wave {mate}: {free / GIB:.2f} GiB free; "
-                f"reserve {reserve_bytes / GIB:.2f} GiB"
+) -> None:
+    """Run Wave once and retain its SAM temporarily for both count outputs."""
+    free = shutil.disk_usage(output).free
+    if free < reserve_bytes:
+        raise ValueError(
+            f"disk reserve reached before Wave {mate}: {free / GIB:.2f} GiB free; "
+            f"reserve {reserve_bytes / GIB:.2f} GiB"
+        )
+    log_path = output / f"wave_{mate}.log"
+    stage = {
+        "name": f"wave_{mate}", "command": command, "status": "running",
+        "started_utc": datetime.now(timezone.utc).isoformat(),
+        "free_bytes_before": free, "log": log_path.name,
+        "temporary_sam": sam_path.name,
+    }
+    stages.append(stage)
+    persist()
+    process = None
+    try:
+        with log_path.open("wb") as log, sam_path.open("x", encoding="utf-8") as sam:
+            process = subprocess.Popen(
+                command, cwd=output, stdout=sam, stderr=log, start_new_session=True
             )
-        log_path = output / f"wave_{mate}.log"
-        stage = {
-            "name": f"wave_{mate}", "command": command, "status": "running",
-            "started_utc": datetime.now(timezone.utc).isoformat(),
-            "free_bytes_before": free, "log": log_path.name,
-        }
-        stages.append(stage)
-        persist()
-        process = None
-        try:
-            with log_path.open("wb") as log:
-                process = subprocess.Popen(
-                    command, cwd=output, stdout=subprocess.PIPE, stderr=log,
-                    start_new_session=True, text=True, encoding="utf-8",
-                )
-                stage["pid"] = process.pid
-                persist()
-                assert process.stdout is not None
-                yield from normalized_records(
-                    process.stdout, mate, args.min_mapq, adapter_metrics[mate]
-                )
-                process.stdout.close()
-                code = process.wait()
-                stage["return_code"] = code
-                if code:
-                    raise ValueError(
-                        f"Wave {mate} alignment failed with exit code {code}; see {log_path}"
-                    )
-            stage["status"] = "complete"
-        except BaseException as error:
-            if process is not None and process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-            stage.update(
-                status="interrupted" if isinstance(error, KeyboardInterrupt) else "failed",
-                error=str(error) or type(error).__name__,
-                return_code=process.poll() if process is not None else None,
-            )
-            raise
-        finally:
-            stage["finished_utc"] = datetime.now(timezone.utc).isoformat()
+            stage["pid"] = process.pid
             persist()
+            code = process.wait()
+            stage["return_code"] = code
+            if code:
+                raise ValueError(
+                    f"Wave {mate} alignment failed with exit code {code}; see {log_path}"
+                )
+        if not sam_path.is_file() or not sam_path.stat().st_size:
+            raise ValueError(f"Wave produced an empty SAM file: {sam_path}")
+        stage["status"] = "complete"
+    except BaseException as error:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        stage.update(
+            status="interrupted" if isinstance(error, KeyboardInterrupt) else "failed",
+            error=str(error) or type(error).__name__,
+            return_code=process.poll() if process is not None else None,
+        )
+        raise
+    finally:
+        stage["finished_utc"] = datetime.now(timezone.utc).isoformat()
+        persist()
+
+
+def wave_sam_records(
+    mates: list[tuple[str, Path]],
+    sam_paths: dict[str, Path],
+    min_mapq: int,
+    adapter_metrics: dict[str, Counter],
+) -> Iterator[str]:
+    """Yield normalized records from the temporary per-mate Wave SAM files."""
+    for mate, _ in mates:
+        with sam_paths[mate].open(encoding="utf-8") as handle:
+            yield from normalized_records(handle, mate, min_mapq, adapter_metrics[mate])
+
+
+def feature_count_commands(
+    args, mates: list[tuple[str, Path]], output: Path
+) -> list[tuple[str, list[str]]]:
+    annotation = getattr(args, "annotation", None)
+    if annotation is None:
+        raise ValueError("--annotation is required for Cleaver-X feature counting")
+    strand_by_mate = feature_strands(args, mates)
+
+    commands = []
+    for mate, _ in mates:
+        command = [
+            "cleaver-x", "count", str((output / f"{args.sample_id}.{mate}.sam").resolve()),
+            "--annotation", str(annotation.resolve()),
+            "--output", str(output / f"feature_counts.{mate}.tsv"),
+            "--feature-type", "exon", "--group-by", "gene_id",
+            "--stranded", str(strand_by_mate[mate]),
+            "--min-mapq", str(args.min_mapq), "--threads", str(args.threads),
+        ]
+        commands.append((mate, command))
+    return commands
+
+
+def feature_strands(args, mates: list[tuple[str, Path]]) -> dict[str, int]:
+    """Map each independently aligned mate to Cleaver-X's 0/1/2 strand mode."""
+    if args.strandedness == "unstranded":
+        return {mate: 0 for mate, _ in mates}
+    if len(mates) == 1:
+        return {"read1": 1 if args.strandedness == "F" else 2}
+
+    # For FR, read1 is sense and read2 antisense. For RF, that is reversed.
+    read1_mode = 1 if args.strandedness == "FR" else 2
+    return {"read1": read1_mode, "read2": 3 - read1_mode}
 
 
 def write_junctions(path: Path, sample_id: str, counts: dict) -> None:
@@ -243,7 +315,9 @@ def run(args) -> None:
         print_plan(args, commands, budget)
         return
     require_budget(budget)
-    tools = ["wave"] + ([] if args.skip_cleaning else ["cleaver"])
+    # Cleaver-X is required even when trimming is skipped because featureCounts
+    # output is part of every Wave run.
+    tools = ["wave", "cleaver-x"]
     require_tools(tools)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.mkdir()
@@ -263,20 +337,43 @@ def run(args) -> None:
             "minimum_anchor": args.min_anchor,
             "minimum_junction_support": args.min_unique,
             "cleaning_skipped": args.skip_cleaning,
+            "gene_feature_counts": {
+                "enabled": True,
+                "feature_type": "exon",
+                "group_by": "gene_id",
+                "strandedness_by_mate": feature_strands(args, mates),
+                "minimum_mapq": args.min_mapq,
+                "count_unit": (
+                    "per-read alignment counts; Wave maps mates independently, so "
+                    "mate files are counted separately and are not fragment counts"
+                ),
+                "assignment_policy": (
+                    "Cleaver-X feature-count rules from raw Wave SAM; this is separate "
+                    "from Splice Girl's no-reported-secondary junction filter"
+                ),
+                "annotation": str(args.annotation.resolve()),
+            },
             "aligner_preset": "splice:sr",
             "maximum_reported_secondary_alignments": args.secondary_limit,
             "minimum_mapq": args.min_mapq,
+            "hydrampp": {
+                "used": args.hydra_slurm is not None,
+                "mode": "slurm" if args.hydra_slurm is not None else "off",
+                "nodelist": args.hydra_slurm,
+                "cpus_per_node": args.hydra_cpus,
+                "splice_pass": (
+                    "single-pass" if args.hydra_slurm is not None else "two-pass"
+                ),
+                "rescue_pass_used": args.hydra_slurm is None,
+            },
             "uniqueness_policy": (
                 "Wave primary with no secondary emitted within the configured "
                 "secondary limit and MAPQ at or above the configured threshold; "
                 "not exhaustive uniqueness and not equivalent to HISAT2 NH:i:1"
             ),
             "known_splice_annotation_passed_to_aligner": False,
-            "alignment_sam_retained": False,
-            "hydrampp": {
-                "used": False,
-                "reason": "Wave 2.3 explicitly rejects HydraMPP when splice mode is enabled",
-            },
+            "alignment_sam_retained_after_success": False,
+            "alignment_sam_temporary": True,
             "count_unit": "primary read alignments",
         },
         "tools": {},
@@ -288,7 +385,12 @@ def run(args) -> None:
         record["tools"] = versions(tools)
         read_paths = [args.read1, *([args.read2] if args.read2 else [])]
         record["inputs"] = [
-            checksum(path) for path in [*read_paths, args.gene_map, args.index]
+            checksum(path)
+            for path in [*read_paths, args.gene_map, args.index, args.annotation]
+        ]
+        record["feature_count_commands"] = [
+            {"mate": mate, "command": command}
+            for mate, command in feature_count_commands(args, mates, output)
         ]
         if not args.skip_cleaning:
             run_stage(
@@ -296,9 +398,39 @@ def run(args) -> None:
             )
 
         metrics = {mate: Counter() for mate, _ in mates}
-        records = wave_records(
-            args, output, mates, stages, persist, metrics, budget["reserve_bytes"]
-        )
+        sam_paths = {
+            mate: output / f"{args.sample_id}.{mate}.sam" for mate, _ in mates
+        }
+        alignment_commands = commands[1:] if not args.skip_cleaning else commands
+        for (mate, _), command in zip(mates, alignment_commands):
+            run_wave_to_sam(
+                output,
+                mate,
+                command,
+                sam_paths[mate],
+                stages,
+                persist,
+                budget["reserve_bytes"],
+            )
+
+        feature_outputs = []
+        for mate, command in feature_count_commands(args, mates, output):
+            run_stage(
+                f"feature_counts_{mate}", [command], output,
+                budget["reserve_bytes"], stages, persist,
+            )
+            for count_output in (
+                output / f"feature_counts.{mate}.tsv",
+                output / f"feature_counts.{mate}.tsv.summary",
+            ):
+                if not count_output.is_file() or not count_output.stat().st_size:
+                    raise ValueError(
+                        f"Cleaver-X did not create a nonempty feature-count output: "
+                        f"{count_output}"
+                    )
+                feature_outputs.append(count_output)
+
+        records = wave_sam_records(mates, sam_paths, args.min_mapq, metrics)
         try:
             counts, stats = count_junctions(
                 records,
@@ -323,7 +455,7 @@ def run(args) -> None:
             mate: dict(counts) for mate, counts in metrics.items()
         }
         stats["known_splice_annotation_passed_to_aligner"] = False
-        stats["hydrampp_used"] = False
+        stats["hydrampp_used"] = args.hydra_slurm is not None
         stats["strand_orientation"] = dict(stats["strand_orientation"])
         record["strand_check"] = wave_strand_check(stats, args.strandedness)
         if record["strand_check"]["status"] in {"hold_for_review", "no_read1_records"}:
@@ -343,12 +475,28 @@ def run(args) -> None:
             )
         junctions = output / "junctions.tsv"
         write_junctions(junctions, args.sample_id, counts)
-        record["outputs"] = [checksum(junctions), checksum(qc_path)]
+        record["outputs"] = [
+            checksum(junctions), checksum(qc_path),
+            *(checksum(path) for path in feature_outputs),
+        ]
         if not args.skip_cleaning:
             fastp_qc = output / "fastp.json"
             if not fastp_qc.is_file() or fastp_qc.stat().st_size == 0:
-                raise ValueError(f"missing Cleaver/fastp QC output: {fastp_qc}")
-            record["outputs"].append(checksum(fastp_qc))
+                raise ValueError(f"missing Cleaver-X fastp QC output: {fastp_qc}")
+            record["outputs"].extend(
+                checksum(path)
+                for path in [
+                    fastp_qc,
+                    output / "trimmed.R1.fastq.gz",
+                    *([output / "trimmed.R2.fastq.gz"] if args.read2 else []),
+                ]
+            )
+        for sam_path in sam_paths.values():
+            sam_path.unlink()
+        record["temporary_alignment_files"] = {
+            "files": [path.name for path in sam_paths.values()],
+            "removed_after_junction_and_feature_counting": True,
+        }
         record["strand_check"] = wave_strand_check(stats, args.strandedness)
         record["status"] = "complete"
     except BaseException as error:
@@ -363,6 +511,12 @@ def run(args) -> None:
     finally:
         save(manifest, record)
     print(f"Splice Girl Wave junction input: {output / 'junctions.tsv'}")
+    for mate, _ in mates:
+        print(f"Cleaver-X {mate} gene counts: {output / f'feature_counts.{mate}.tsv'}")
+        print(
+            f"Cleaver-X {mate} assignment summary: "
+            f"{output / f'feature_counts.{mate}.tsv.summary'}"
+        )
 
 
 def build_index(args) -> None:
@@ -414,10 +568,12 @@ def build_index(args) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    check_parser = sub.add_parser("check", help="check external Wave and Cleaver commands")
+    check_parser = sub.add_parser(
+        "check", help="check external Wave and Cleaver-X commands"
+    )
     check_parser.add_argument(
         "--skip-cleaning", action="store_true",
-        help="check Wave only when the input reads are already cleaned",
+        help="note that trimming is skipped; Cleaver-X is still required for gene counts",
     )
     for action in ("plan-index", "index"):
         item = sub.add_parser(action)
@@ -431,6 +587,10 @@ def main(argv: list[str] | None = None) -> int:
         item.add_argument("--read2", type=Path)
         item.add_argument("--index", type=Path, required=True)
         item.add_argument("--gene-map", type=Path, required=True)
+        item.add_argument(
+            "--annotation", type=Path, required=True,
+            help="matching GTF/GFF used by Cleaver-X gene-level exon counting",
+        )
         item.add_argument("--output-dir", type=Path, required=True)
         item.add_argument(
             "--strandedness", choices=["unstranded", "F", "R", "FR", "RF"], required=True
@@ -449,16 +609,26 @@ def main(argv: list[str] | None = None) -> int:
         item.add_argument("--skip-cleaning", action="store_true")
         item.add_argument("--exclude-duplicates", action="store_true")
         item.add_argument("--min-free-gb", type=float, default=2.0)
+        item.add_argument(
+            "--hydra-slurm",
+            help="enable Wave HydraMPP across this Slurm node list (patched Wave 2.3 required)",
+        )
+        item.add_argument(
+            "--hydra-cpus", type=int,
+            help="CPUs per Slurm node; required with --hydra-slurm",
+        )
     args = parser.parse_args(argv)
     try:
         if args.command == "check":
-            tools = ["wave"] + ([] if args.skip_cleaning else ["cleaver"])
+            tools = ["wave", "cleaver-x"]
             require_tools(tools)
             print(json.dumps(versions(tools), indent=2))
             print(
-                "HydraMPP splice alignment: unavailable in Wave 2.3; "
-                "the Wave source rejects HydraMPP when splice mode is enabled."
+                "HydraMPP splice alignment requires the Splice Girl single-pass "
+                "Wave 2.3 patch; see preprocessing/WAVE_GUIDE.md."
             )
+            if args.skip_cleaning:
+                print("Read trimming will be skipped; Cleaver-X is still required for feature counts.")
         elif args.command in {"plan-index", "index"}:
             build_index(args)
         else:
