@@ -90,6 +90,44 @@ def wave_align_command(args, output: Path, reads: Path) -> list[str]:
     return command
 
 
+def rastqc_command(args, reads: list[Path], report_dir: Path) -> list[str]:
+    """Build one RastQC report command for raw or cleaned reads."""
+    return [
+        "rastqc", "-t", str(args.threads), "--multiqc-json",
+        "-o", str(report_dir), *(str(path.resolve()) for path in reads),
+    ]
+
+
+def rastqc_stage_commands(args, output: Path) -> list[tuple[str, list[str], Path]]:
+    """Return optional raw-read and post-cleaning QC stages."""
+    if not getattr(args, "with_rastqc", False):
+        return []
+    stages = [
+        (
+            "rastqc_input" if args.skip_cleaning else "rastqc_raw",
+            [args.read1, *([args.read2] if args.read2 else [])],
+            output / "qc" / ("input" if args.skip_cleaning else "raw"),
+        )
+    ]
+    if not args.skip_cleaning:
+        cleaned = [output / "trimmed.R1.fastq.gz"]
+        if args.read2:
+            cleaned.append(output / "trimmed.R2.fastq.gz")
+        stages.append(("rastqc_post_cleaning", cleaned, output / "qc" / "post_cleaning"))
+    return [
+        (name, rastqc_command(args, reads, report_dir), report_dir)
+        for name, reads, report_dir in stages
+    ]
+
+
+def rastqc_report_files(report_dir: Path) -> list[Path]:
+    """Collect RastQC artifacts and fail if the command wrote no reports."""
+    files = sorted(path for path in report_dir.rglob("*") if path.is_file())
+    if not files:
+        raise ValueError(f"RastQC completed without creating reports in {report_dir}")
+    return files
+
+
 def configuration(args) -> tuple[Path, list[list[str]], list[tuple[str, Path]]]:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.sample_id):
         raise ValueError("sample ID must use letters, numbers, dot, hyphen, or underscore")
@@ -149,6 +187,11 @@ def configuration(args) -> tuple[Path, list[list[str]], list[tuple[str, Path]]]:
 
 
 def print_plan(args, commands, budget) -> None:
+    for name, command, report_dir in rastqc_stage_commands(
+        args, args.output_dir.resolve()
+    ):
+        print(f"[{name}] " + shlex.join(command))
+        print(f"# RastQC report directory: {report_dir}")
     offset = 0
     if not args.skip_cleaning:
         print("[clean] " + shlex.join(commands[0]))
@@ -318,6 +361,8 @@ def run(args) -> None:
     # Cleaver-X is required even when trimming is skipped because featureCounts
     # output is part of every Wave run.
     tools = ["wave", "cleaver-x"]
+    if getattr(args, "with_rastqc", False):
+        tools.append("rastqc")
     require_tools(tools)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.mkdir()
@@ -331,12 +376,28 @@ def run(args) -> None:
         "disk_preflight": budget,
         "inputs": [],
         "stages": stages,
+        "rastqc_reports": [],
         "settings": {
             "sample_id": args.sample_id,
             "strandedness": args.strandedness,
             "minimum_anchor": args.min_anchor,
             "minimum_junction_support": args.min_unique,
             "cleaning_skipped": args.skip_cleaning,
+            "rastqc": {
+                "enabled": getattr(args, "with_rastqc", False),
+                "raw_reads_checked": (
+                    getattr(args, "with_rastqc", False) and not args.skip_cleaning
+                ),
+                "supplied_reads_checked_without_cleaning": (
+                    getattr(args, "with_rastqc", False) and args.skip_cleaning
+                ),
+                "post_cleaning_reads_checked": (
+                    getattr(args, "with_rastqc", False) and not args.skip_cleaning
+                ),
+                "post_cleaning_check_skipped_because_cleaning_is_skipped": (
+                    getattr(args, "with_rastqc", False) and args.skip_cleaning
+                ),
+            },
             "gene_feature_counts": {
                 "enabled": True,
                 "feature_type": "exon",
@@ -392,10 +453,35 @@ def run(args) -> None:
             {"mate": mate, "command": command}
             for mate, command in feature_count_commands(args, mates, output)
         ]
+        qc_commands = rastqc_stage_commands(args, output)
+        record["rastqc_commands"] = [
+            {"stage": name, "command": command, "report_dir": str(report_dir)}
+            for name, command, report_dir in qc_commands
+        ]
+        for _, _, report_dir in qc_commands:
+            report_dir.mkdir(parents=True, exist_ok=True)
+        if qc_commands:
+            run_stage(
+                qc_commands[0][0], [qc_commands[0][1]], output,
+                budget["reserve_bytes"], stages, persist,
+            )
+            record["rastqc_reports"].extend(
+                checksum(path) for path in rastqc_report_files(qc_commands[0][2])
+            )
+            persist()
         if not args.skip_cleaning:
             run_stage(
                 "clean", [commands[0]], output, budget["reserve_bytes"], stages, persist
             )
+            if len(qc_commands) > 1:
+                run_stage(
+                    "rastqc_post_cleaning", [qc_commands[1][1]], output,
+                    budget["reserve_bytes"], stages, persist,
+                )
+                record["rastqc_reports"].extend(
+                    checksum(path) for path in rastqc_report_files(qc_commands[1][2])
+                )
+                persist()
 
         metrics = {mate: Counter() for mate, _ in mates}
         sam_paths = {
@@ -479,6 +565,10 @@ def run(args) -> None:
             checksum(junctions), checksum(qc_path),
             *(checksum(path) for path in feature_outputs),
         ]
+        if qc_commands:
+            if not record["rastqc_reports"]:
+                raise ValueError("RastQC completed without creating report files")
+            record["outputs"].extend(record["rastqc_reports"])
         if not args.skip_cleaning:
             fastp_qc = output / "fastp.json"
             if not fastp_qc.is_file() or fastp_qc.stat().st_size == 0:
@@ -575,6 +665,10 @@ def main(argv: list[str] | None = None) -> int:
         "--skip-cleaning", action="store_true",
         help="note that trimming is skipped; Cleaver-X is still required for gene counts",
     )
+    check_parser.add_argument(
+        "--with-rastqc", action="store_true",
+        help="also check that RastQC is installed",
+    )
     for action in ("plan-index", "index"):
         item = sub.add_parser(action)
         item.add_argument("--reference", type=Path, required=True)
@@ -607,6 +701,13 @@ def main(argv: list[str] | None = None) -> int:
             help="minimum Wave MAPQ for the Wave-specific candidate rule",
         )
         item.add_argument("--skip-cleaning", action="store_true")
+        item.add_argument(
+            "--with-rastqc", action="store_true",
+            help=(
+                "QC supplied reads and, when cleaning is enabled, the reads "
+                "after Cleaver-X cleaning"
+            ),
+        )
         item.add_argument("--exclude-duplicates", action="store_true")
         item.add_argument("--min-free-gb", type=float, default=2.0)
         item.add_argument(
@@ -621,6 +722,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "check":
             tools = ["wave", "cleaver-x"]
+            if args.with_rastqc:
+                tools.append("rastqc")
             require_tools(tools)
             print(json.dumps(versions(tools), indent=2))
             print(

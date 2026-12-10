@@ -111,6 +111,7 @@ interpretation.
 | Running the complete software workflow | [Step-by-step software guide](docs/running_the_tool.md) |
 | Processing local FASTQ samples | [Cleaver/HISAT2 guide](preprocessing/HISAT2_GUIDE.md) |
 | Trying RAW Lab Wave on one sample | [Optional Wave splice pilot guide](preprocessing/WAVE_GUIDE.md) |
+| Staged plan for QC, PhiX, Wave, graphs, fusions and variants | [Pipeline expansion plan](docs/dr_white_pipeline_expansion.md) |
 | Comparing Splice Girl with RAW Lab tools | [Tool comparison plan](docs/raw_lab_tool_comparison.md) |
 | Using less space during preprocessing | [Streaming BAM and disk checks](preprocessing/HISAT2_GUIDE.md#save-disk-space-with-streaming-bam) |
 | Checking one real sample end to end | [Bounded real-data pilot](docs/real_pilot.md) |

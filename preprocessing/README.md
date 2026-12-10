@@ -12,7 +12,8 @@ counts. It uses a Wave-specific reported-candidate/MAPQ policy and is not
 interchangeable with the HISAT2 cohort method. HydraMPP
 Slurm mode is available with the documented Wave 2.3 single-pass compatibility
 patch; that mode skips Wave's two-pass junction rescue and needs separate
-validation.
+validation. The [pipeline expansion plan](../docs/dr_white_pipeline_expansion.md)
+lists the staged RastQC, PhiX, Wave, gene-count, graph, fusion, and variant work.
 
 The HISAT2 adapter now offers `--storage-mode stream-bam` to avoid writing a
 large SAM file, plus pre-run disk estimates and interruption logs. See the

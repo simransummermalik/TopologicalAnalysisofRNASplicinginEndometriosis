@@ -10,7 +10,9 @@ counts have been checked against known truth and compared fairly with HISAT2.
 
 ```text
 FASTQ mates
+  -> optional RastQC raw-read reports
   -> optional Cleaver-X fastp cleaning + JSON QC
+  -> optional RastQC post-cleaning reports
   -> Wave 2.3 splice:sr alignment, one mate at a time
   -> temporary Wave SAM files used by Splice Girl and Cleaver-X
   -> junctions.tsv + junction_qc.json + per-mate gene counts and summaries
@@ -25,6 +27,14 @@ and QC file. Wave does not receive the project's known-splice-site file.
 Without HydraMPP, Wave uses its regular two-pass splice
 mode; with HydraMPP, it uses Wave's single-pass splice mode because the
 two-pass junction-rescue step is not distributed.
+
+RastQC is an optional quality-reporting step. With `--with-rastqc`, the runner
+checks raw reads before trimming and trimmed reads after Cleaver-X fastp, then
+records the report files and RastQC version in the manifest. RastQC reports
+quality; Cleaver-X fastp performs trimming. The adapter does not treat RastQC
+warnings as an automatic pass/fail decision; review the reports before
+proceeding. If `--skip-cleaning` is set, only the supplied input reads are
+checked because this run did not create post-cleaning reads.
 
 ## Before starting
 
@@ -102,6 +112,16 @@ This checks for `wave` and `cleaver-x`. Cleaver-X remains required when
 `--skip-cleaning` is used because it creates the gene feature counts; that
 option skips only trimming.
 
+When RastQC will be used, include it in preflight:
+
+```sh
+python3 preprocessing/wave_pipeline.py check --with-rastqc
+```
+
+RastQC is available from Bioconda with `conda install -c bioconda rastqc`, or
+from its [upstream project](https://github.com/Huang-lab/RastQC). It is a
+separate program and is not bundled with Splice Girl.
+
 ## 2. Build a Wave index once
 
 Use the matching reference FASTA and choose a new output filename:
@@ -130,7 +150,8 @@ python3 preprocessing/wave_pipeline.py plan \
   --annotation references/gencode_v50/gencode.v50.primary_assembly.annotation.gtf.gz \
   --output-dir preprocessing/runs/wave/SRR36710386 \
   --strandedness RF \
-  --threads 8
+  --threads 8 \
+  --with-rastqc
 ```
 
 `plan` checks the files, shows the aligner commands and estimates temporary
@@ -151,7 +172,8 @@ python3 preprocessing/wave_pipeline.py run \
   --annotation references/gencode_v50/gencode.v50.primary_assembly.annotation.gtf.gz \
   --output-dir preprocessing/runs/wave/SRR36710386 \
   --strandedness RF \
-  --threads 8
+  --threads 8 \
+  --with-rastqc
 ```
 
 For already cleaned reads, add `--skip-cleaning`. The run writes
