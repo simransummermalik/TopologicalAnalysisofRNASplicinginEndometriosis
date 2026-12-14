@@ -272,6 +272,15 @@ def configuration(args):
         ),
         "--qc-json",
         str(output / "junction_qc.json"),
+        "--review-output",
+        str(
+            output
+            / (
+                "junction_candidates.partial.tsv"
+                if mode == "stream-bam"
+                else "junction_candidates.tsv"
+            )
+        ),
         "--min-anchor",
         str(args.min_anchor),
         "--min-unique",
@@ -421,6 +430,7 @@ def run(args):
                 "aligned.partial.bam",
                 "aligned.partial.bam.bai",
                 "junctions.partial.tsv",
+                "junction_candidates.partial.tsv",
             ]:
                 path = output / name
                 if not path.is_file() or not path.stat().st_size:
@@ -429,10 +439,12 @@ def run(args):
                 ("aligned.partial.bam", "aligned.bam"),
                 ("aligned.partial.bam.bai", "aligned.bam.bai"),
                 ("junctions.partial.tsv", "junctions.tsv"),
+                ("junction_candidates.partial.tsv", "junction_candidates.tsv"),
             ]:
                 (output / source).rename(output / destination)
         required = [
             output / "junctions.tsv",
+            output / "junction_candidates.tsv",
             output / "junction_qc.json",
             output / "aligned.bam",
             output / "aligned.bam.bai",
@@ -459,6 +471,7 @@ def run(args):
     finally:
         save(manifest, record)
     print(f"Splice Girl junction input: {output / 'junctions.tsv'}")
+    print(f"Junctions for annotation review: {output / 'junction_candidates.tsv'}")
     if record["strand_check"]["status"] in {"hold_for_review", "no_read1_records"}:
         print(
             "WARNING: strand check did not pass; this sample is held for review and "

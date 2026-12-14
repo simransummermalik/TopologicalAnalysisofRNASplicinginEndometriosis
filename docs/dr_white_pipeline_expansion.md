@@ -1,8 +1,9 @@
 # Dr. White's RNA-seq pipeline expansion plan
 
 **Drafted:** 2026-12-08  
-**Status:** Implementation plan; the existing HISAT2 cohort method remains the
-reproducible baseline until a new path passes the checks below.
+**Status:** The first standalone gene-locus SVG command is implemented. The
+existing HISAT2 cohort method remains the reproducible baseline until the new
+visual and pipeline branches pass the checks below.
 
 ## Goal
 
@@ -29,7 +30,7 @@ be mixed into the GRCh38 cohort tables.
 paired raw FASTQ
   -> RastQC raw-read reports
   -> Cleaver-X fastp trimming/filtering + fastp-compatible JSON
-  -> pair-aware PhiX screen/removal, if the raw libraries contain PhiX
+  -> optional pair-aware PhiX screen/removal, if QC supports contamination
   -> RastQC post-cleaning reports
   -> one splice-aware human aligner and a build-matched reference
   -> alignment QC and retained alignments for review
@@ -44,10 +45,12 @@ separate optional branches from the same documented read/reference set:
 ```
 
 PhiX is a sequencing-control contaminant, not human sequence. Do not assume
-that fastp, Wave, or Cleaver-X removes it. The filter must be pair-aware, record
-how many read pairs were removed, and preserve R1/R2 synchronization. The
-existing STAR prototype has an optional Bowtie2 PhiX route; validate its exact
-pair-retention rule before reusing it in the Wave path.
+that fastp, Wave, or Cleaver-X removes it. The optional Wave path now screens
+R1 and R2 independently against a Bowtie2 PhiX index, removes the entire pair
+if either mate aligns, checks that the original mates are synchronized, and
+records removed/retained pair counts. Enable it only if the library metadata
+or read-QC supports contamination. This screen still needs a positive-control
+and HPC run before the group adopts its thresholds.
 
 ## Work phases and completion gates
 
@@ -60,8 +63,9 @@ pair-retention rule before reusing it in the Wave path.
   HISAT2 output.
 - Record Wave version, Cleaver-X version, RastQC version, reference/annotation
   checksums, command lines, strandedness, and all QC decisions.
-- Keep the private Wave archive/source and its build products out of the public
-  repository unless its owner and license explicitly allow redistribution.
+- Install Wave 2.3.0 as the separate public `wave-aligner` Cargo package;
+  Splice Girl invokes the `wave` executable and does not bundle it. Keep Wave's
+  CC-BY-NC-4.0 license and commercial-use restriction visible to users.
 
 **Gate:** `wave_pipeline.py plan` succeeds and every input is build-matched;
 then a single-node Wave run completes without HydraMPP.
@@ -72,11 +76,13 @@ then a single-node Wave run completes without HydraMPP.
    summaries.
 2. Run Cleaver-X `fastp` on paired reads; retain trimmed FASTQs, JSON report,
    command, and read-pair counts.
-3. Screen trimmed pairs against the PhiX reference. If the screen removes
-   reads, verify that both mates stay paired and quantify PhiX, retained, and
-   rejected pairs.
-4. Run RastQC again on the post-cleaning (and, if applicable, post-PhiX) reads.
-5. Compare before/after read counts, quality summaries, and pair synchronization.
+3. If justified, screen trimmed pairs against the PhiX reference. The current
+   Wave runner removes the whole pair if either mate maps and writes a pair
+   count summary.
+4. Run RastQC again after trimming and, if PhiX filtering is enabled, after
+   filtering; compare read counts and quality summaries across those stages.
+5. Confirm that retained R1/R2 records remain synchronized and reconcile the
+   filter's input, removed, and retained pair counts.
 
 **Gate:** all reported input/output counts reconcile; both mates are valid FASTQ
 with the same number and order of records; contamination removal is supported by
@@ -109,10 +115,25 @@ reported metric to its input.
 
 ### Phase 2A — Make the graph interpretable at the gene locus
 
-The current `visualize` SVG explains the Hodge decomposition and preserves
-coordinate-based node IDs, but it does not yet draw the gene on a genomic
-coordinate track. Add a locus panel to the report so an audience can connect
-the graph to where the exons sit in the genome:
+**Implemented review view:** [`scripts/locus_view.py`](../scripts/locus_view.py)
+draws a sample/gene SVG from the junction TSV, matching GENCODE GTF, and
+junction map. It can overlay uniquely boundary-matched `not_in_graph_map`
+events in amber from the separate `junction_candidates.tsv` after the GTF
+coordinate annotation step. These candidate-only arcs never enter the Hodge
+input. The separate
+[`scripts/summarize_junction_candidates.py`](../scripts/summarize_junction_candidates.py)
+reports which events recur across completed sample runs. Its group summaries
+are descriptive, treat missing candidate rows as not reported rather than
+biological zeroes, and do not calculate p-values. Usage is in the
+[run guide](running_the_tool.md#draw-a-gene-locus-view). Inspect coordinates
+against source rows before presenting or interpreting the figure.
+
+The Rust `visualize` SVG explains the Hodge decomposition and preserves
+coordinate-based node IDs, but it still does not draw the gene on a genomic
+coordinate track. The new standalone figure is an initial view; integrating
+this information into the Rust report remains future work. The final view
+should let an audience connect graph edges to where the exons sit in the
+genome:
 
 - Show the gene symbol/ID, chromosome, strand, and the coordinate convention.
 - Draw annotated exon intervals along the genomic locus and draw observed
@@ -185,9 +206,11 @@ whether Wave should become a supported alternative workflow.
 - First establish a correct single-node Wave result.
 - Then benchmark the same sample with and without HydraMPP for wall time,
   memory, junction counts, and feature counts.
-- The current Wave 2.3 HydraMPP compatibility path requires single-pass splice
-  mode and omits Wave's two-pass junction-rescue step. Keep that as a distinct
-  mode and quantify the difference; do not label the runs equivalent.
+- The published Wave 2.3.0 release does not allow HydraMPP when splice mode is
+  enabled. A repository patch provides a custom single-pass splice build, but
+  omits Wave's two-pass junction-rescue step. Keep that custom mode separate
+  and quantify the difference; do not label it equivalent to the published
+  single-node two-pass mode.
 - Use a multi-node allocation only after confirming shared reference access,
   clean shutdown, and worker failure handling.
 
@@ -260,22 +283,30 @@ then report the caller, filters, annotation version, and RNA-only limitations.
 
 ## Coding progress and immediate next actions
 
-The first code increment adds optional RastQC raw-read and post-cleaning stages
-to the Wave pilot runner. The `--with-rastqc` flag is visible in `check` and
-`plan`; runs record the version, commands, report paths, and report checksums.
-This is not yet HPC-validated. Keep the feature optional so current HISAT2
-cohort processing remains unchanged.
+The code includes a review path for graph-excluded junctions, coordinate
+matching against GENCODE exon boundaries, candidate-only arcs on the gene-locus
+SVG, and a descriptive cross-sample recurrence table. It also has a Wave 2.3.0
+adapter installable from crates.io, with optional Cleaver-X trimming/counts,
+RastQC stages, and pair-aware PhiX filtering. A separate custom Wave patch
+enables experimental HydraMPP single-pass splice mapping. STAR/Arriba fusion
+and FastVEP VCF annotation wrappers are implemented as independent branches;
+neither creates evidence (a fusion caller or variant caller is still required).
+These extensions still need HPC and positive-control validation before they
+are treated as established methods; HISAT2 remains the cohort baseline.
 
-1. On one HPC sample, run `check --with-rastqc`, inspect the `plan`, and execute
-   a new Wave pilot output folder. Open both RastQC report sets and review the
-   run manifest before deciding on any QC thresholds.
-2. Add an explicit pair-aware PhiX screen only if the sample/library metadata
-   or QC reports support PhiX contamination. The screen must preserve pair
-   synchronization and record input, removed, and retained pair counts.
-3. Implement the locus-aware graph view above, then validate the displayed
-   intervals and junction coordinates against the GTF and original table.
-4. Continue with SIRV truth checks and the bounded Wave/HISAT2 comparison before
-   considering cohort-wide Wave processing.
+1. Use a sample with known PhiX contamination (or a synthetic positive control)
+   to validate the optional pair filter and inspect its pair-count summary.
+2. Run the Wave pipeline on one same-read HISAT2 pilot sample; review each
+   RastQC report, the Cleaver-X feature-count summaries, the Wave manifest, and
+   the junction/candidate outputs.
+3. Generate one candidate-overlay locus SVG and check its exon intervals and
+   junction coordinates against the GTF and source tables.
+4. Build the cross-sample candidate recurrence summary only after the matching
+   run directories and conditions are assembled; keep it descriptive.
+5. Continue with SIRV truth checks and the bounded Wave/HISAT2 comparison
+   before considering cohort-wide Wave processing. Run the STAR/Arriba and
+   FastVEP wrappers only with validated, matching references and suitable
+   positive-control inputs.
 
 Do not start a T2T run until a matching T2T annotation and graph-node map are
 assembled and reviewed.

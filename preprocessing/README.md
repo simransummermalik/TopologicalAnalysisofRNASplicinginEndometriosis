@@ -6,14 +6,14 @@ junction QC, provenance, and the actual external-tool smoke test. The notes
 below describe the retained **legacy STAR prototype**, not the production adapter.
 
 An [optional Wave 2.3 pilot adapter](WAVE_GUIDE.md) is also available for
-single-sample comparison. By default it trims with Cleaver-X, writes a
-Splice Girl junction table, and produces Cleaver-X per-mate gene feature
-counts. It uses a Wave-specific reported-candidate/MAPQ policy and is not
-interchangeable with the HISAT2 cohort method. HydraMPP
-Slurm mode is available with the documented Wave 2.3 single-pass compatibility
-patch; that mode skips Wave's two-pass junction rescue and needs separate
-validation. The [pipeline expansion plan](../docs/dr_white_pipeline_expansion.md)
-lists the staged RastQC, PhiX, Wave, gene-count, graph, fusion, and variant work.
+single-sample comparison. Install its public `wave-aligner` 2.3.0 crate with
+Cargo; by default the adapter trims with Cleaver-X, writes a Splice Girl
+junction table, and produces Cleaver-X per-mate gene feature counts. It uses a
+Wave-specific reported-candidate/MAPQ policy and is not interchangeable with
+the HISAT2 cohort method. Published Wave splice mode is single-node. A separate
+custom Wave source patch enables experimental HydraMPP single-pass splice
+mapping; it skips Wave's two-pass junction rescue and still needs validation.
+See the [Wave guide](WAVE_GUIDE.md) and the [pipeline expansion plan](../docs/dr_white_pipeline_expansion.md).
 
 The HISAT2 adapter now offers `--storage-mode stream-bam` to avoid writing a
 large SAM file, plus pre-run disk estimates and interruption logs. See the

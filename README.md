@@ -111,6 +111,10 @@ interpretation.
 | Running the complete software workflow | [Step-by-step software guide](docs/running_the_tool.md) |
 | Processing local FASTQ samples | [Cleaver/HISAT2 guide](preprocessing/HISAT2_GUIDE.md) |
 | Trying RAW Lab Wave on one sample | [Optional Wave splice pilot guide](preprocessing/WAVE_GUIDE.md) |
+| Viewing annotated exons and observed junctions at a gene locus | [Gene-locus SVG guide](docs/running_the_tool.md#draw-a-gene-locus-view) |
+| Reviewing junctions that did not enter the Hodge graph | [Junction candidate notes](preprocessing/HISAT2_GUIDE.md#5-plan-and-run-the-batch) |
+| Calling separate RNA fusion candidates | [STAR + Arriba workflow](docs/running_the_tool.md#run-a-separate-fusion-candidate-workflow) |
+| Annotating an existing variant VCF | [FastVEP workflow](docs/running_the_tool.md#annotate-a-variant-vcf-with-fastvep) |
 | Staged plan for QC, PhiX, Wave, graphs, fusions and variants | [Pipeline expansion plan](docs/dr_white_pipeline_expansion.md) |
 | Comparing Splice Girl with RAW Lab tools | [Tool comparison plan](docs/raw_lab_tool_comparison.md) |
 | Using less space during preprocessing | [Streaming BAM and disk checks](preprocessing/HISAT2_GUIDE.md#save-disk-space-with-streaming-bam) |

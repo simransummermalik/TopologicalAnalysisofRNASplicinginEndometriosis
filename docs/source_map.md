@@ -16,7 +16,7 @@ Overleaf or in the presentation files.
 | Math specification | [`docs/math_spec.md`](math_spec.md) | Equations, orientation, numerical checks, and limits | Available locally |
 | Data methods | [`docs/data_methods.md`](data_methods.md) | Reference genome, annotation, and junction conventions | Available locally |
 | RAW Lab tool comparison | [`docs/raw_lab_tool_comparison.md`](raw_lab_tool_comparison.md) | Current fit, compatibility gaps, and a fair Wave/HISAT2 comparison plan | Available locally |
-| Optional Wave pilot | [`preprocessing/WAVE_GUIDE.md`](../preprocessing/WAVE_GUIDE.md) | Run a single-sample Wave splice-aware pilot, including optional HydraMPP Slurm mode with the Wave single-pass patch | Adapter and patch implemented; not cohort-validated |
+| Optional Wave pilot | [`preprocessing/WAVE_GUIDE.md`](../preprocessing/WAVE_GUIDE.md) | Install public `wave-aligner` 2.3.0 and run the single-node splice-aware pilot; optional HydraMPP needs a custom single-pass patch | Adapter implemented; not cohort-validated |
 | Junction table comparison helper | [`scripts/compare_junction_tables.py`](../scripts/compare_junction_tables.py) | Summarizes exact junction overlap and read-support concordance between two standardized tables | Available locally; can compare a Wave pilot output with a HISAT2 output |
 
 The repository does not silently recreate the missing parent proposal. When the

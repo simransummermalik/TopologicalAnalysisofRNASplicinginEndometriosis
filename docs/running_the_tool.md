@@ -114,6 +114,119 @@ retains stage logs/partial files after failures or interruptions. The
 explains the reserve, memory controls and retry behavior. No existing data
 are automatically deleted.
 
+### Draw a gene locus view
+
+`scripts/locus_view.py` makes an SVG for one sample and one gene. It lines up
+the observed graph edges with literal exon intervals from the same GTF used to
+build the junction map. It uses only Python's standard library; no plotting
+package or web server is needed.
+
+Use the exact GTF and gene map that were used to create the junction table.
+For example, with the checked SRR36710387 pilot files in this checkout:
+
+```sh
+python3 scripts/locus_view.py \
+  --junctions data/pilots/SRR36710387_real_validation_nov18/checked/junctions.tsv \
+  --gene-map references/hisat2_v50_pilot_nov17/junction_exon_map.tsv \
+  --gtf references/gencode_v50/gencode.v50.primary_assembly.annotation.gtf.gz \
+  --sample SRR36710387 \
+  --gene ENSG00000001084.15 \
+  --output locus-SRR36710387-ENSG00000001084.15.svg
+```
+
+The reference files under `references/` are large and are not committed to
+Git. On HPC, pass the reference and shared-site gene-map paths from that run.
+If you want to view another gene, use its exact versioned `gene_id` from the
+junction TSV. The SVG opens directly in a browser; hover over exon blocks and
+junction arrows for their exact coordinates and support.
+
+The top graph boxes are Splice Girl graph-node intervals. The transcript rows
+are actual GTF exon intervals. A junction absent from the supplied map is
+kept separately in each preprocessing run's `junction_candidates.tsv`, so it
+does not silently enter the Hodge input. First match candidate boundaries to
+genes using the matching GTF:
+
+```sh
+python3 scripts/annotate_junction_candidates.py \
+  --candidates /path/to/run/junction_candidates.tsv \
+  --gtf references/gencode_v50/gencode.v50.primary_assembly.annotation.gtf.gz \
+  --output /path/to/run/junction_candidates_annotated.tsv
+```
+
+Then add uniquely gene-boundary-matched candidate arcs to the SVG with
+`--annotated-candidates /path/to/run/junction_candidates_annotated.tsv`. They
+are shown in amber and labeled as candidate-only; they are not part of the
+Hodge result. A local junction does not prove a complete new transcript, and
+this one-gene graph is not a fusion caller. Those need separate evidence and
+validation.
+
+To compare candidate junctions across completed, separately processed samples,
+use the same `runs.tsv` sheet used by `preprocessing/assemble_runs.py`:
+
+```sh
+python3 scripts/summarize_junction_candidates.py \
+  --samples analysis/cohort_primary/runs.tsv \
+  --output-dir analysis/cohort_primary/candidate_review
+```
+
+This produces a long table of sample-level evidence and a recurrence table with
+case/control counts and support among samples where each event was reported.
+Because the candidate file applies the run's minimum-support filter, an absent
+row is **not** treated as a biological zero. The summary is descriptive and
+does not calculate p-values or call a junction novel.
+
+## Run a separate fusion-candidate workflow
+
+Fusion calling uses a separate STAR alignment because the Hodge junction
+alignment was not produced with the fusion-caller settings. Give this command
+the **cleaned paired FASTQs** from Cleaver-X and a matching STAR index, FASTA,
+GTF, and Arriba reference files (blacklist, known fusions, and protein domains):
+
+```sh
+python3 scripts/run_arriba.py \
+  --read1 /path/to/cleaned/SAMPLE.R1.fastq.gz \
+  --read2 /path/to/cleaned/SAMPLE.R2.fastq.gz \
+  --star-index /path/to/star_index \
+  --gtf /path/to/matching.gtf \
+  --fasta /path/to/matching_genome.fa \
+  --reference-build GRCh38.p14 \
+  --blacklist /path/to/arriba_blacklist.tsv.gz \
+  --known-fusions /path/to/arriba_known_fusions.tsv.gz \
+  --protein-domains /path/to/arriba_protein_domains.gff3 \
+  --output-dir analysis/fusions/SAMPLE \
+  --threads 4 --min-free-gb 20
+```
+
+The outputs are `fusions.tsv`, `fusions.discarded.tsv`, the STAR alignment and
+logs, plus a manifest with commands, checksums, and tool versions. Arriba rows
+are **fusion candidates**, not validated fusions. Review support and mapping
+artifacts, confirm all reference files match the same genome build, and use a
+known-fusion positive control before screening the cohort. This branch does
+not change the sample's Splice Girl junction table or Hodge result.
+
+## Annotate a variant VCF with FastVEP
+
+FastVEP annotates an existing VCF. It does not discover variants from reads,
+and a fusion table is not a substitute for a variant-call VCF. After a separate
+validated caller has made a VCF, annotate it with the exact matching GFF3 and
+reference FASTA:
+
+```sh
+python3 scripts/run_fastvep.py \
+  --input-vcf /path/to/called_variants.vcf \
+  --gff3 /path/to/matching_annotation.gff3 \
+  --fasta /path/to/matching_genome.fa \
+  --reference-build GRCh38 \
+  --output analysis/variants/annotated.vcf \
+  --log analysis/variants/fastvep.log
+```
+
+Add `--sa-dir /path/to/fastvep_databases` only when you have build-matched
+supplementary databases. The output VCF contains FastVEP's `CSQ` consequence
+annotations; the run manifest records inputs, versions, and output checksums.
+RNA-seq variant calls cover expressed sequence and need careful filtering; an
+annotation is not evidence that a variant causes endometriosis.
+
 The gene evidence helpers are documented in
 [gene_set_methods.md](gene_set_methods.md). The repository now contains
 source-backed risk/environment extractions and a 661-gene candidate table;

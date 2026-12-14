@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Wave 2.3 with Cleaver-X trimming/counting and emit Splice Girl junctions.
+"""Run public Wave 2.3.0 with Cleaver-X trimming/counting and emit junctions.
 
 The existing Cleaver/HISAT2 route remains the cohort workflow. Wave 2.3 does
 not accept the project's annotated splice-site file, does not emit NH, and maps
@@ -19,16 +19,61 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
 from hisat2_pipeline import checksum, require_tools, save, versions
+from filter_phix_pairs import index_files as phix_index_files
 from pipeline_runtime import GIB, interruption_handlers, run_stage
-from sam_junctions import count_junctions
+from sam_junctions import count_junctions, write_junction_review
 from strand_orientation import EXPECTED_READ1, review_message, summarize
 from wave_sam_adapter import normalized_records
+
+WAVE_REQUIRED_VERSION = (2, 3, 0)
+WAVE_VERSION_RE = re.compile(r"(?<![0-9])([0-9]+)\.([0-9]+)\.([0-9]+)(?![0-9])")
+WAVE_HYDRA_PATCH_MARKER = "Splice Girl Hydra single-pass splice patch"
+
+
+def require_wave_version(hydra: bool = False) -> str:
+    """Fail before creating outputs if the installed binary is not the adapter target."""
+    executable = shutil.which("wave")
+    if executable is None:
+        raise ValueError("cannot find wave executable; install wave-aligner 2.3.0")
+    version = subprocess.run(
+        [executable, "--version"], capture_output=True, text=True,
+        check=False, timeout=15,
+    )
+    version_text = (version.stdout + version.stderr).strip()
+    match = WAVE_VERSION_RE.search(version_text)
+    if version.returncode != 0 or match is None:
+        raise ValueError(
+            "could not identify Wave's version from `wave --version`; "
+            "this adapter requires wave-aligner 2.3.0"
+        )
+    installed = tuple(int(part) for part in match.groups())
+    if installed != WAVE_REQUIRED_VERSION:
+        raise ValueError(
+            f"Wave {'.'.join(map(str, installed))} is installed, but this adapter "
+            "is pinned to wave-aligner 2.3.0; install it with `cargo install "
+            "wave-aligner --version 2.3.0 --locked`"
+        )
+    if hydra:
+        help_result = subprocess.run(
+            [executable, "--help"], capture_output=True, text=True,
+            check=False, timeout=15,
+        )
+        help_text = help_result.stdout + help_result.stderr
+        if help_result.returncode != 0 or WAVE_HYDRA_PATCH_MARKER not in help_text:
+            raise ValueError(
+                "--hydra-slurm requires the optional Splice Girl-patched Wave 2.3.0 "
+                "binary; the standard crates.io release supports single-node splice "
+                "mode only. Build the exact patched source described in "
+                "preprocessing/WAVE_GUIDE.md, then confirm `wave --help` shows: "
+                f"{WAVE_HYDRA_PATCH_MARKER}"
+            )
+    return version_text
 
 
 def free_space_budget(args) -> dict:
@@ -38,6 +83,9 @@ def free_space_budget(args) -> dict:
     # Wave SAM files are temporary inputs to both junction and Cleaver-X gene
     # counting. The estimate covers temporary text alignments plus cleaned reads.
     multiplier = 13 if not args.skip_cleaning else 12
+    if args.phix_index:
+        # Allow for filtered read pairs and the temporary per-mate Bowtie2 hit files.
+        multiplier += 2
     reserve = math.ceil(args.min_free_gb * GIB)
     parent = args.output_dir.resolve()
     while not parent.exists():
@@ -90,6 +138,25 @@ def wave_align_command(args, output: Path, reads: Path) -> list[str]:
     return command
 
 
+def phix_screen_command(args, output: Path) -> list[str] | None:
+    if not args.phix_index:
+        return None
+    read1 = args.read1.resolve() if args.skip_cleaning else output / "trimmed.R1.fastq.gz"
+    read2 = args.read2.resolve() if args.skip_cleaning else output / "trimmed.R2.fastq.gz"
+    return [
+        sys.executable,
+        str(Path(__file__).with_name("filter_phix_pairs.py")),
+        "--read1", str(read1),
+        "--read2", str(read2),
+        "--index", str(args.phix_index),
+        "--output1", str(output / "phix_filtered.R1.fastq.gz"),
+        "--output2", str(output / "phix_filtered.R2.fastq.gz"),
+        "--summary", str(output / "phix_filter.json"),
+        "--workdir", str(output / "phix_screen_work"),
+        "--threads", str(args.threads),
+    ]
+
+
 def rastqc_command(args, reads: list[Path], report_dir: Path) -> list[str]:
     """Build one RastQC report command for raw or cleaned reads."""
     return [
@@ -114,6 +181,9 @@ def rastqc_stage_commands(args, output: Path) -> list[tuple[str, list[str], Path
         if args.read2:
             cleaned.append(output / "trimmed.R2.fastq.gz")
         stages.append(("rastqc_post_cleaning", cleaned, output / "qc" / "post_cleaning"))
+    if args.phix_index:
+        filtered = [output / "phix_filtered.R1.fastq.gz", output / "phix_filtered.R2.fastq.gz"]
+        stages.append(("rastqc_post_phix", filtered, output / "qc" / "post_phix"))
     return [
         (name, rastqc_command(args, reads, report_dir), report_dir)
         for name, reads, report_dir in stages
@@ -141,6 +211,10 @@ def configuration(args) -> tuple[Path, list[list[str]], list[tuple[str, Path]]]:
         raise ValueError(f"missing or empty annotation GTF/GFF file: {annotation}")
     if args.read2 and args.read1.resolve() == args.read2.resolve():
         raise ValueError("read1 and read2 must be different files")
+    if args.phix_index:
+        if args.read2 is None:
+            raise ValueError("pair-preserving PhiX filtering currently requires paired-end reads")
+        phix_index_files(Path(args.phix_index))
     if args.threads < 1 or args.min_anchor < 1 or args.min_unique < 1:
         raise ValueError("threads, min-anchor, and min-unique must be positive")
     if args.secondary_limit < 1:
@@ -168,6 +242,8 @@ def configuration(args) -> tuple[Path, list[list[str]], list[tuple[str, Path]]]:
     clean2 = (
         args.read2.resolve() if args.skip_cleaning else output / "trimmed.R2.fastq.gz"
     ) if args.read2 else None
+    align1 = output / "phix_filtered.R1.fastq.gz" if args.phix_index else clean1
+    align2 = output / "phix_filtered.R2.fastq.gz" if args.phix_index else clean2
     commands = []
     if not args.skip_cleaning:
         clean = [
@@ -178,9 +254,9 @@ def configuration(args) -> tuple[Path, list[list[str]], list[tuple[str, Path]]]:
             clean.extend(["-I", str(args.read2.resolve()), "-O", str(clean2), "-2"])
         commands.append(clean)
 
-    mates = [("read1", clean1)]
-    if clean2:
-        mates.append(("read2", clean2))
+    mates = [("read1", align1)]
+    if align2:
+        mates.append(("read2", align2))
     for _, read in mates:
         commands.append(wave_align_command(args, output, read))
     return output, commands, mates
@@ -196,6 +272,9 @@ def print_plan(args, commands, budget) -> None:
     if not args.skip_cleaning:
         print("[clean] " + shlex.join(commands[0]))
         offset = 1
+    phix_command = phix_screen_command(args, args.output_dir.resolve())
+    if phix_command:
+        print("[phix_screen; remove pair if either mate maps] " + shlex.join(phix_command))
     mates = ("read1", "read2") if args.read2 else ("read1",)
     for mate, command in zip(mates, commands[offset:]):
         sam_path = args.output_dir.resolve() / f"{args.sample_id}.{mate}.sam"
@@ -361,9 +440,12 @@ def run(args) -> None:
     # Cleaver-X is required even when trimming is skipped because featureCounts
     # output is part of every Wave run.
     tools = ["wave", "cleaver-x"]
+    if args.phix_index:
+        tools.append("bowtie2")
     if getattr(args, "with_rastqc", False):
         tools.append("rastqc")
     require_tools(tools)
+    require_wave_version(hydra=args.hydra_slurm is not None)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.mkdir()
 
@@ -383,6 +465,11 @@ def run(args) -> None:
             "minimum_anchor": args.min_anchor,
             "minimum_junction_support": args.min_unique,
             "cleaning_skipped": args.skip_cleaning,
+            "phix_filter": {
+                "enabled": args.phix_index is not None,
+                "policy": "remove the pair if either mate independently aligns to PhiX",
+                "index_prefix": str(args.phix_index) if args.phix_index else None,
+            },
             "rastqc": {
                 "enabled": getattr(args, "with_rastqc", False),
                 "raw_reads_checked": (
@@ -445,10 +532,15 @@ def run(args) -> None:
     try:
         record["tools"] = versions(tools)
         read_paths = [args.read1, *([args.read2] if args.read2 else [])]
+        if args.phix_index:
+            read_paths.extend(phix_index_files(Path(args.phix_index)))
         record["inputs"] = [
             checksum(path)
             for path in [*read_paths, args.gene_map, args.index, args.annotation]
         ]
+        phix_command = phix_screen_command(args, output)
+        if phix_command:
+            record["phix_screen_command"] = phix_command
         record["feature_count_commands"] = [
             {"mate": mate, "command": command}
             for mate, command in feature_count_commands(args, mates, output)
@@ -460,6 +552,7 @@ def run(args) -> None:
         ]
         for _, _, report_dir in qc_commands:
             report_dir.mkdir(parents=True, exist_ok=True)
+        qc_index = 0
         if qc_commands:
             run_stage(
                 qc_commands[0][0], [qc_commands[0][1]], output,
@@ -469,19 +562,46 @@ def run(args) -> None:
                 checksum(path) for path in rastqc_report_files(qc_commands[0][2])
             )
             persist()
+            qc_index = 1
         if not args.skip_cleaning:
             run_stage(
                 "clean", [commands[0]], output, budget["reserve_bytes"], stages, persist
             )
-            if len(qc_commands) > 1:
+            if qc_index < len(qc_commands) and qc_commands[qc_index][0] == "rastqc_post_cleaning":
                 run_stage(
-                    "rastqc_post_cleaning", [qc_commands[1][1]], output,
+                    qc_commands[qc_index][0], [qc_commands[qc_index][1]], output,
                     budget["reserve_bytes"], stages, persist,
                 )
                 record["rastqc_reports"].extend(
-                    checksum(path) for path in rastqc_report_files(qc_commands[1][2])
+                    checksum(path) for path in rastqc_report_files(qc_commands[qc_index][2])
                 )
                 persist()
+                qc_index += 1
+
+        if phix_command:
+            run_stage(
+                "phix_screen", [phix_command], output,
+                budget["reserve_bytes"], stages, persist,
+            )
+            summary_path = output / "phix_filter.json"
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            if summary.get("status") != "complete" or not summary.get("input_pairs"):
+                raise ValueError(f"PhiX screen did not produce a complete pair summary: {summary_path}")
+            for path in (output / "phix_filtered.R1.fastq.gz", output / "phix_filtered.R2.fastq.gz"):
+                if not path.is_file() or not path.stat().st_size:
+                    raise ValueError(f"PhiX screen did not create nonempty paired output: {path}")
+            record["phix_filter"] = checksum(summary_path)
+            persist()
+            if qc_index < len(qc_commands) and qc_commands[qc_index][0] == "rastqc_post_phix":
+                run_stage(
+                    qc_commands[qc_index][0], [qc_commands[qc_index][1]], output,
+                    budget["reserve_bytes"], stages, persist,
+                )
+                record["rastqc_reports"].extend(
+                    checksum(path) for path in rastqc_report_files(qc_commands[qc_index][2])
+                )
+                persist()
+                qc_index += 1
 
         metrics = {mate: Counter() for mate, _ in mates}
         sam_paths = {
@@ -517,6 +637,8 @@ def run(args) -> None:
                 feature_outputs.append(count_output)
 
         records = wave_sam_records(mates, sam_paths, args.min_mapq, metrics)
+        review_counts = Counter()
+        review_gene_ids = defaultdict(set)
         try:
             counts, stats = count_junctions(
                 records,
@@ -531,6 +653,8 @@ def run(args) -> None:
                     f"-N {args.secondary_limit}, and primary MAPQ >= {args.min_mapq}; "
                     "not exhaustive uniqueness and not equivalent to NH:i:1"
                 ),
+                review_counts=review_counts,
+                review_gene_ids=review_gene_ids,
             )
         finally:
             records.close()
@@ -554,6 +678,15 @@ def run(args) -> None:
         qc_path = output / "junction_qc.json"
         with qc_path.open("x", encoding="utf-8") as handle:
             json.dump(stats, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        candidate_path = output / "junction_candidates.tsv"
+        write_junction_review(
+            candidate_path,
+            args.sample_id,
+            review_counts,
+            review_gene_ids,
+            args.min_unique,
+        )
         if not counts:
             raise ValueError(
                 f"no eligible annotated junctions passed; inspect {qc_path}, the "
@@ -562,13 +695,24 @@ def run(args) -> None:
         junctions = output / "junctions.tsv"
         write_junctions(junctions, args.sample_id, counts)
         record["outputs"] = [
-            checksum(junctions), checksum(qc_path),
+            checksum(junctions), checksum(candidate_path), checksum(qc_path),
             *(checksum(path) for path in feature_outputs),
         ]
         if qc_commands:
             if not record["rastqc_reports"]:
                 raise ValueError("RastQC completed without creating report files")
             record["outputs"].extend(record["rastqc_reports"])
+        if record.get("outputs") is None:
+            record["outputs"] = []
+        if args.phix_index:
+            record["outputs"].extend(
+                checksum(path)
+                for path in (
+                    output / "phix_filtered.R1.fastq.gz",
+                    output / "phix_filtered.R2.fastq.gz",
+                    output / "phix_filter.json",
+                )
+            )
         if not args.skip_cleaning:
             fastp_qc = output / "fastp.json"
             if not fastp_qc.is_file() or fastp_qc.stat().st_size == 0:
@@ -601,6 +745,7 @@ def run(args) -> None:
     finally:
         save(manifest, record)
     print(f"Splice Girl Wave junction input: {output / 'junctions.tsv'}")
+    print(f"Junctions for annotation review: {output / 'junction_candidates.tsv'}")
     for mate, _ in mates:
         print(f"Cleaver-X {mate} gene counts: {output / f'feature_counts.{mate}.tsv'}")
         print(
@@ -627,6 +772,7 @@ def build_index(args) -> None:
         print(shlex.join(command))
         return
     require_tools(["wave"])
+    require_wave_version()
     output.parent.mkdir(parents=True, exist_ok=True)
     record = {
         "pipeline": "Splice Girl Wave 2.3 reference index preparation",
@@ -669,6 +815,10 @@ def main(argv: list[str] | None = None) -> int:
         "--with-rastqc", action="store_true",
         help="also check that RastQC is installed",
     )
+    check_parser.add_argument(
+        "--with-phix", action="store_true",
+        help="also check that Bowtie2 is installed for optional paired PhiX screening",
+    )
     for action in ("plan-index", "index"):
         item = sub.add_parser(action)
         item.add_argument("--reference", type=Path, required=True)
@@ -702,6 +852,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         item.add_argument("--skip-cleaning", action="store_true")
         item.add_argument(
+            "--phix-index",
+            type=Path,
+            help=(
+                "optional Bowtie2 PhiX index prefix; removes both mates if either mate aligns"
+            ),
+        )
+        item.add_argument(
             "--with-rastqc", action="store_true",
             help=(
                 "QC supplied reads and, when cleaning is enabled, the reads "
@@ -712,7 +869,10 @@ def main(argv: list[str] | None = None) -> int:
         item.add_argument("--min-free-gb", type=float, default=2.0)
         item.add_argument(
             "--hydra-slurm",
-            help="enable Wave HydraMPP across this Slurm node list (patched Wave 2.3 required)",
+            help=(
+                "experimental multi-node splice mode; requires the custom Wave 2.3.0 "
+                "patch and omits two-pass junction rescue"
+            ),
         )
         item.add_argument(
             "--hydra-cpus", type=int,
@@ -724,11 +884,15 @@ def main(argv: list[str] | None = None) -> int:
             tools = ["wave", "cleaver-x"]
             if args.with_rastqc:
                 tools.append("rastqc")
+            if args.with_phix:
+                tools.append("bowtie2")
             require_tools(tools)
+            require_wave_version()
             print(json.dumps(versions(tools), indent=2))
             print(
-                "HydraMPP splice alignment requires the Splice Girl single-pass "
-                "Wave 2.3 patch; see preprocessing/WAVE_GUIDE.md."
+                "Published Wave 2.3.0 is ready for single-node splice mode. "
+                "Optional HydraMPP splice mode requires the separate Splice Girl "
+                "patch; see preprocessing/WAVE_GUIDE.md."
             )
             if args.skip_cleaning:
                 print("Read trimming will be skipped; Cleaver-X is still required for feature counts.")

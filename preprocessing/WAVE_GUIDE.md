@@ -13,9 +13,12 @@ FASTQ mates
   -> optional RastQC raw-read reports
   -> optional Cleaver-X fastp cleaning + JSON QC
   -> optional RastQC post-cleaning reports
+  -> optional pair-aware PhiX screen (remove pair if either mate maps)
+  -> optional RastQC post-PhiX reports
   -> Wave 2.3 splice:sr alignment, one mate at a time
   -> temporary Wave SAM files used by Splice Girl and Cleaver-X
-  -> junctions.tsv + junction_qc.json + per-mate gene counts and summaries
+  -> junctions.tsv + junction_candidates.tsv + junction_qc.json
+  -> Cleaver-X per-mate gene counts and assignment summaries
   -> remove temporary SAM files after both counts finish
 ```
 
@@ -24,6 +27,10 @@ temporary SAM files after both counting steps succeed. It records Wave and
 Cleaver-X versions, input checksums, settings, commands, logs,
 junction-assignment QC, and the exact uniqueness policy in the run manifest
 and QC file. Wave does not receive the project's known-splice-site file.
+`junction_candidates.tsv` keeps unique, anchor-qualified observations that
+were not represented as a single Hodge edge (not in the graph map, ambiguous,
+or same-node). These rows are for annotation review and are not added to the
+Hodge input.
 Without HydraMPP, Wave uses its regular two-pass splice
 mode; with HydraMPP, it uses Wave's single-pass splice mode because the
 two-pass junction-rescue step is not distributed.
@@ -33,17 +40,38 @@ checks raw reads before trimming and trimmed reads after Cleaver-X fastp, then
 records the report files and RastQC version in the manifest. RastQC reports
 quality; Cleaver-X fastp performs trimming. The adapter does not treat RastQC
 warnings as an automatic pass/fail decision; review the reports before
-proceeding. If `--skip-cleaning` is set, only the supplied input reads are
-checked because this run did not create post-cleaning reads.
+proceeding. If `--skip-cleaning` is set, the supplied input reads are checked;
+when PhiX filtering is enabled, RastQC also checks the resulting retained pairs.
+
+PhiX removal is opt-in. Add `--phix-index PREFIX` only when library metadata or
+QC supports PhiX contamination and a Bowtie2 index for PhiX174 is available.
+Splice Girl screens R1 and R2 independently and removes the whole pair if
+either mate aligns, keeping the two output FASTQs synchronized. The manifest
+records the index checksums, commands, per-mate hits, removed/retained pair
+counts, and filtered FASTQs. This uses Bowtie2; Wave itself is not used for the
+contamination screen.
 
 ## Before starting
 
-You need a Wave 2.3 `wave` executable, the RAW Lab `cleaver-x` command, Python,
-a matching GTF/GFF annotation, and a Wave `.wav2` index made from the same GRCh38
-reference used for the GENCODE exon map. Wave is not bundled in this repository
-or in the `splice-girl` crates.io package. The private Wave source archive is
-not committed. Build and use Wave only if you have permission to access that
-source and under its own CC BY-NC-4.0 terms.
+You need Wave 2.3.0, the RAW Lab `cleaver-x` command, Python, a matching
+GTF/GFF annotation, and a Wave `.wav2` index made from the same GRCh38 reference
+used for the GENCODE exon map. Wave is published as the `wave-aligner` crate;
+installing it creates the `wave` command. It remains a separately installed
+tool and is not bundled in Splice Girl's repository release or its crates.io
+package. Wave is licensed CC BY-NC-4.0, so check its terms before using it in a
+commercial setting.
+
+Install the published version with Cargo:
+
+```sh
+cargo install wave-aligner --version 2.3.0 --locked
+export PATH="$HOME/.cargo/bin:$PATH"
+wave --version
+```
+
+Wave's splice-aware command is `wave align ... -p splice:sr`; the guide below
+uses this published CLI. Wave 2.3.0 splice mode runs on one node. Use
+`--threads` for the CPUs assigned to that node.
 
 Install Cleaver-X with Cargo if it is not already available:
 
@@ -57,18 +85,27 @@ Cleaver-X trims reads and produces gene-level exon counts. Splice Girl still
 produces its separate junction table for graph analysis. The gene count table
 does not feed the Hodge graph calculation.
 
-## Enable Wave splice mode with HydraMPP
+## Optional: HydraMPP with a custom Wave build
 
-The supplied Wave 2.3 source rejects HydraMPP for splice runs. The small patch
-at [`patches/wave-2.3-hydra-single-pass-splice.patch`](patches/wave-2.3-hydra-single-pass-splice.patch)
-allows HydraMPP only with `--single-pass`, and passes the splice settings to
-each worker. It does not distribute Wave's two-pass junction-rescue step. The
-patch changes Wave source; Splice Girl does not include or install Wave, and
-you need permission to use the local Wave source under its CC BY-NC-4.0 terms.
+The published Wave 2.3.0 crate supports HydraMPP for ordinary read mapping, but
+its splice mode rejects HydraMPP. Do not pass `--hydra-slurm` to the standard
+crates.io installation for this RNA workflow. The optional patch at
+[`patches/wave-2.3-hydra-single-pass-splice.patch`](patches/wave-2.3-hydra-single-pass-splice.patch)
+changes Wave source to allow HydraMPP in **single-pass splice mode**. It is a
+custom build, not the published crates.io binary, and it omits Wave's two-pass
+junction-rescue stage. Use the ordinary single-node mode above unless a
+multi-node run is needed and this custom build has been validated.
 
-In an authorized Wave 2.3 source checkout, apply and build the patch:
+The patch is tied to the exact 2.3.0 release. Download that public crate source
+so the patch does not accidentally apply to a different Wave version:
 
 ```sh
+mkdir -p wave-2.3.0-hydra-source
+curl -L https://crates.io/api/v1/crates/wave-aligner/2.3.0/download \
+  -o wave-aligner-2.3.0.crate
+tar -xzf wave-aligner-2.3.0.crate \
+  -C wave-2.3.0-hydra-source --strip-components=1
+cd wave-2.3.0-hydra-source
 patch --dry-run -p1 \
   < /path/to/TopologicalAnalysisofRNASplicinginEndometriosis/preprocessing/patches/wave-2.3-hydra-single-pass-splice.patch
 patch -p1 \
@@ -76,12 +113,14 @@ patch -p1 \
 cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
 wave --version
+wave --help | head -n 3
 ```
 
-Use the patched binary from a Slurm allocation with more than one node. The
-Wave guide's HydraMPP Slurm mode starts worker processes on the allocated
-nodes; the reference index must be readable at the same path on every node.
-Splice Girl adds `--single-pass` automatically when `--hydra-slurm` is used:
+The patched top-level help must include `Splice Girl Hydra single-pass splice
+patch`; Splice Girl checks this marker before accepting HydraMPP mode. Use the
+patched binary from a Slurm allocation with more than one node. The reference
+index must be readable at the same path on every node. Splice Girl adds
+`--single-pass` automatically when `--hydra-slurm` is used:
 
 ```sh
 python3 preprocessing/wave_pipeline.py plan \
@@ -108,9 +147,9 @@ HISAT2; do not treat them as identical methods.
 python3 preprocessing/wave_pipeline.py check
 ```
 
-This checks for `wave` and `cleaver-x`. Cleaver-X remains required when
-`--skip-cleaning` is used because it creates the gene feature counts; that
-option skips only trimming.
+This checks for `wave` version 2.3.0 and `cleaver-x`. Cleaver-X remains
+required when `--skip-cleaning` is used because it creates the gene feature
+counts; that option skips only trimming.
 
 When RastQC will be used, include it in preflight:
 
@@ -121,6 +160,12 @@ python3 preprocessing/wave_pipeline.py check --with-rastqc
 RastQC is available from Bioconda with `conda install -c bioconda rastqc`, or
 from its [upstream project](https://github.com/Huang-lab/RastQC). It is a
 separate program and is not bundled with Splice Girl.
+
+If the optional PhiX screen is approved, also check for Bowtie2:
+
+```sh
+python3 preprocessing/wave_pipeline.py check --with-phix
+```
 
 ## 2. Build a Wave index once
 
@@ -162,6 +207,9 @@ directory for every run.
 
 After the plan looks right, change `plan` to `run`:
 
+When PhiX contamination is supported by the library metadata or QC, add
+`--phix-index references/phix/phix` to both commands. Leave it out otherwise.
+
 ```sh
 python3 preprocessing/wave_pipeline.py run \
   --sample-id SRR36710386 \
@@ -177,8 +225,12 @@ python3 preprocessing/wave_pipeline.py run \
 ```
 
 For already cleaned reads, add `--skip-cleaning`. The run writes
-`junctions.tsv`, `junction_qc.json`, `feature_counts.read1.tsv` and its
+`junctions.tsv`, `junction_candidates.tsv`, `junction_qc.json`,
+`feature_counts.read1.tsv` and its
 assignment summary, plus the corresponding read2 files for paired-end data.
+With `--phix-index`, it also retains `phix_filtered.R1.fastq.gz`,
+`phix_filtered.R2.fastq.gz`, and `phix_filter.json` with per-mate hit and
+removed/retained pair counts.
 It also writes a manifest and logs for cleaning, each Wave mate, and feature
 counting. The junction TSV can be used with Splice Girl's ordinary
 `validate`, `analyze`, or report commands. A completed run is marked `complete`

@@ -1,11 +1,12 @@
 # Comparing Splice Girl with RAW Lab tools
 
-**Status: an optional Wave 2.3 single-sample splice pilot adapter and a small
-HydraMPP compatibility patch are implemented. HydraMPP splice runs require
-the patched Wave build and Wave single-pass mode; they are not yet validated on
-the cohort.** The Wave source snapshot inspected here is
-`gitignore/wave-main-2.zip` (Wave 2.3.0, dated December 2, 2026). The archive
-is intentionally kept out of Git and the Splice Girl crate.
+**Status: an optional Wave 2.3.0 single-sample splice pilot adapter and a
+separate HydraMPP compatibility patch are implemented. The standard published
+Wave crate supports the adapter's single-node splice path; the experimental
+HydraMPP splice path needs a custom patched build and has not been validated on
+the cohort.** Wave 2.3.0 is published on crates.io as `wave-aligner`; its CLI is
+`wave`. The local source snapshot `gitignore/wave-main-2.zip` is retained for
+development comparison only, not required to install or run the standard pilot.
 
 ## What each tool does
 
@@ -15,17 +16,18 @@ is intentionally kept out of Git and the Splice Girl crate.
 | **Cleaver / Cleaver-X** | Runs read-processing utilities used by the existing preprocessing path. The current guide calls `cleaver fastp` and `cleaver samtools`; HISAT2 performs the cohort splice-aware alignment. | Cleaver commands are already used by the Cleaver/HISAT2 pipeline. The optional Wave pilot can use Cleaver for trimming. |
 | **HISAT2** | Maps RNA-seq reads to the human reference and supplies SAM records used by the junction counter. The production configuration also gives HISAT2 known splice sites. | Current alignment path for the project’s real-data workflow. |
 | **Wave 2.3.0** | An alternative read aligner. The optional `preprocessing/wave_pipeline.py` adapter runs its `splice:sr` preset and streams SAM records into Splice Girl's junction counter. | Implemented for single-sample pilots; not validated on the full cohort and not the frozen study method. |
-| **HydraMPP** | Distributes Wave read batches across processes or Slurm nodes; it is not a read aligner or a splice-event caller. | The Splice Girl adapter supports Wave's Slurm HydraMPP mode when used with the compatibility-patched Wave 2.3 build. HydraMPP requires Wave `--single-pass`; the global junction-rescue pass is not distributed. This mode still needs real-data validation. |
+| **HydraMPP** | Distributes Wave read batches across processes or Slurm nodes; it is not a read aligner or a splice-event caller. | The published Wave 2.3.0 release rejects HydraMPP when splice mode is enabled. An optional patch in this repository adds a custom single-pass splice path; the global junction-rescue pass is not distributed. This custom mode still needs real-data validation. |
 | **SpliceLogic** | Finds named alternative-splicing events from transcript sets or differential-transcript-usage results. | A possible downstream comparison after transcript-level quantification/event inputs exist. It cannot consume Splice Girl's junction TSV as if it were a transcript set. |
 
 References: [Cleaver-X](https://github.com/raw-lab/cleaver-x),
 [HydraMPP-Rust](https://github.com/raw-lab/hydraMPP-Rust),
-[SpliceLogic](https://github.com/thelovelab/splicelogic), and the
-[Wave project](https://github.com/raw-lab/wave) (private; local snapshot only).
+[SpliceLogic](https://github.com/thelovelab/splicelogic), [Wave on
+crates.io](https://crates.io/crates/wave-aligner), and the [public Wave
+source](https://github.com/raw-lab/wave-aligner).
 
 ## Wave compatibility findings
 
-Wave's local `Cargo.toml` identifies version 2.3.0 and the `CC-BY-NC-4.0`
+The published Wave crate is version 2.3.0 and declares the `CC-BY-NC-4.0`
 license. Its README describes an Illumina splice-aware command using the
 `splice:sr` preset, and says paired mates are mapped independently. The local
 README's speed and accuracy figures are from the authors' simulated chr21
@@ -130,17 +132,18 @@ graphs, calculate a case-control test, or determine biological significance.
 Its Pearson correlation is calculated only over exact shared junctions, so it
 should be read alongside the exclusive-junction counts and Jaccard values.
 
-## Packaging and license boundary
+## Install and license boundary
 
-The inspected Wave archive labels Wave `CC-BY-NC-4.0`; the HydraMPP and
-Cleaver-X projects also identify their code as noncommercially licensed. The
-adapter and comparison helper are Splice Girl repository code; they do not
-bundle, install, or execute Wave source automatically. The Wave archive remains
-outside Git and outside the crates.io package.
+Install Wave for the optional pilot with `cargo install wave-aligner --version
+2.3.0 --locked`; this provides the `wave` executable. Splice Girl calls that
+external executable and does not bundle the Wave binary or library in its own
+crate. Wave's CC-BY-NC-4.0 license is noncommercial; check its terms before
+using it in a commercial setting. Cleaver-X and HydraMPP also have separate
+licenses and installation steps.
 
 ## HydraMPP splice mode: implementation boundary
 
-Wave 2.3's original Hydra implementation rejects splice mode. The patch at
+The published Wave 2.3.0 Hydra implementation rejects splice mode. The patch at
 [`preprocessing/patches/wave-2.3-hydra-single-pass-splice.patch`](../preprocessing/patches/wave-2.3-hydra-single-pass-splice.patch)
 enables distributed **single-pass** Wave splice mapping: each worker maps its
 own read batch with Wave's splice-aware mapper, and the host restores input
@@ -148,8 +151,8 @@ order. It also sends the splice flag and maximum-intron setting to the workers.
 The run-wide two-pass junction database and rescue of short junction-overhang
 reads are deliberately not distributed. The Splice Girl adapter therefore
 adds `--single-pass` when HydraMPP Slurm mode is requested and records the
-rescue-pass setting in its manifest. Users need an authorized Wave 2.3 source
-checkout to apply and build this patch; Wave is not bundled in Git or in the
-Splice Girl crate. See the [Wave pilot guide](../preprocessing/WAVE_GUIDE.md)
-for build and run steps. Treat HydraMPP single-pass and Wave's default
-two-pass output as distinct methods until benchmarked against known truth.
+rescue-pass setting in its manifest. Users need a Wave 2.3.0 source checkout to
+apply and build this patch; it is not the standard crates.io binary. See the
+[Wave pilot guide](../preprocessing/WAVE_GUIDE.md) for installation and build
+steps. Treat HydraMPP single-pass and Wave's default two-pass output as distinct
+methods until benchmarked against known truth.

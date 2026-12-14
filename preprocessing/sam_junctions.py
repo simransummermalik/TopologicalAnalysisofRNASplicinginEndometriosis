@@ -14,7 +14,7 @@ import csv
 import json
 import re
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Iterable
 
@@ -57,6 +57,8 @@ def count_junctions(
     exclude_duplicates: bool = False,
     uniqueness_tag: str = "NH",
     uniqueness_policy: str | None = None,
+    review_counts: Counter | None = None,
+    review_gene_ids: dict | None = None,
 ):
     if not sample_id or any(char in sample_id for char in "\t\r\n"):
         raise ValueError("sample_id must be nonempty and contain no tab or newline")
@@ -67,6 +69,10 @@ def count_junctions(
     mapping = load_gene_map(gene_map_path)
     stats = Counter()
     ambiguous_target_multiplicity = Counter()
+    if review_counts is None:
+        review_counts = Counter()
+    if review_gene_ids is None:
+        review_gene_ids = defaultdict(set)
     counts = Counter()
     orientation = Counter()
     for line_number, raw in enumerate(lines, 1):
@@ -122,6 +128,8 @@ def count_junctions(
             targets = mapping.get((fields[2], start, end, strand), set())
             if not targets:
                 stats["unannotated_junction_observations"] += 1
+                review_key = (fields[2], start, end, strand, "not_in_graph_map")
+                review_counts[review_key] += 1
             elif len(targets) != 1:
                 stats["ambiguous_junction_observations"] += 1
                 ambiguous_target_multiplicity[len(targets)] += 1
@@ -129,9 +137,15 @@ def count_junctions(
                     stats["ambiguous_across_genes"] += 1
                 else:
                     stats["ambiguous_within_one_gene"] += 1
+                review_key = (fields[2], start, end, strand, "ambiguous_graph_map")
+                review_counts[review_key] += 1
+                review_gene_ids[review_key].update(target[0] for target in targets)
             elif next(iter(targets))[1] == next(iter(targets))[2]:
                 # Both ends fall in one node; a self-loop has no graph meaning.
                 stats["same_node_junction_observations"] += 1
+                review_key = (fields[2], start, end, strand, "same_node")
+                review_counts[review_key] += 1
+                review_gene_ids[review_key].update(target[0] for target in targets)
             else:
                 counts[next(iter(targets))] += 1
                 stats["assigned_junction_observations"] += 1
@@ -211,7 +225,10 @@ def convert_sam(
     exclude_duplicates=False,
     uniqueness_tag="NH",
     uniqueness_policy=None,
+    review_output: Path | None = None,
 ):
+    review_counts = Counter()
+    review_gene_ids = defaultdict(set)
     with sam_path.open(encoding="utf-8") as handle:
         return convert_lines(
             handle,
@@ -224,6 +241,9 @@ def convert_sam(
             exclude_duplicates,
             uniqueness_tag,
             uniqueness_policy,
+            review_output,
+            review_counts,
+            review_gene_ids,
         )
 
 
@@ -238,10 +258,18 @@ def convert_lines(
     exclude_duplicates=False,
     uniqueness_tag="NH",
     uniqueness_policy=None,
+    review_output: Path | None = None,
+    review_counts: Counter | None = None,
+    review_gene_ids: dict | None = None,
 ):
     """Apply the same converter to a file or a supervised SAM stream."""
-    if output.exists() or qc.exists():
-        raise ValueError("refusing to overwrite junction TSV or QC output")
+    protected = [output, qc, *([review_output] if review_output else [])]
+    existing = [path for path in protected if path.exists()]
+    if existing:
+        raise ValueError(
+            "refusing to overwrite output(s): "
+            + ", ".join(str(path) for path in existing)
+        )
     counts, stats = count_junctions(
         lines,
         gene_map,
@@ -251,10 +279,21 @@ def convert_lines(
         exclude_duplicates,
         uniqueness_tag,
         uniqueness_policy,
+        review_counts,
+        review_gene_ids,
     )
     qc.parent.mkdir(parents=True, exist_ok=True)
     with qc.open("x", encoding="utf-8") as handle:
         json.dump(stats, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    if review_output is not None:
+        write_junction_review(
+            review_output,
+            stats["sample_id"],
+            review_counts or Counter(),
+            review_gene_ids or {},
+            min_unique,
+        )
     if not counts:
         raise ValueError(
             f"no eligible annotated junctions passed; inspect {qc}, the configured uniqueness and XS tags, annotation, anchors, and support thresholds"
@@ -269,6 +308,44 @@ def convert_lines(
     return stats
 
 
+def write_junction_review(
+    path: Path,
+    sample_id: str,
+    counts: Counter,
+    gene_ids: dict,
+    minimum_support: int,
+) -> None:
+    """Write junction observations excluded from the graph input for review.
+
+    `not_in_graph_map` is a candidate for annotation review, not proof of a
+    novel biological splice event. The other statuses describe graph-map
+    ambiguity or a self-loop that the Hodge graph intentionally excludes.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        writer.writerow(
+            [
+                "sample_id",
+                "chromosome",
+                "intron_start",
+                "intron_end",
+                "strand",
+                "supporting_read_alignments",
+                "map_status",
+                "candidate_gene_ids",
+            ]
+        )
+        for key, support in sorted(counts.items()):
+            if support < minimum_support:
+                continue
+            chromosome, start, end, strand, status = key
+            candidates = ";".join(sorted(gene_ids.get(key, set()))) or "."
+            writer.writerow(
+                [sample_id, chromosome, start, end, strand, support, status, candidates]
+            )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("sam", "gene-map", "output", "qc-json"):
@@ -276,6 +353,14 @@ def main():
     parser.add_argument("--sample-id", required=True)
     parser.add_argument("--min-anchor", type=int, required=True)
     parser.add_argument("--min-unique", type=int, required=True)
+    parser.add_argument(
+        "--review-output",
+        type=Path,
+        help=(
+            "optional TSV of junction observations not represented as one graph "
+            "edge (not in map, ambiguous, or same-node)"
+        ),
+    )
     parser.add_argument("--exclude-duplicates", action="store_true")
     parser.add_argument("--uniqueness-tag", choices=["NH", "ZU"], default="NH")
     parser.add_argument("--uniqueness-policy", default=None)
@@ -293,6 +378,7 @@ def main():
             args.exclude_duplicates,
             args.uniqueness_tag,
             args.uniqueness_policy,
+            args.review_output,
         )
     except (OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)

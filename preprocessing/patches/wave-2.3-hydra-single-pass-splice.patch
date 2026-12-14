@@ -1,3 +1,14 @@
+--- a/src/bin/wave/main.rs
++++ b/src/bin/wave/main.rs
+@@ -40,7 +40,7 @@
+ #[command(
+     name = "wave",
+     version,
+-    about = "Wave — minimizer-chained wavefront/DP read mapper (pure Rust) · RAW Lab",
++    about = "Wave — minimizer-chained wavefront/DP read mapper (pure Rust) · RAW Lab · Splice Girl Hydra single-pass splice patch",
+     long_about = None
+ )]
+ struct Cli {
 --- a/src/bin/wave/hydra.rs
 +++ b/src/bin/wave/hydra.rs
 @@ -32,7 +32,7 @@

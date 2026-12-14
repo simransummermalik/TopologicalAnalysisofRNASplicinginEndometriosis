@@ -8,9 +8,10 @@ The old `run_preprocessing.py` remains a separate STAR prototype.
 one sample's FASTQ file(s)
   -> cleaver fastp: clean reads and save QC
   -> HISAT2: align reads using the matching genome and annotated splice sites
-  -> sam_junctions.py: count eligible annotated junctions
+  -> sam_junctions.py: count graph-eligible junctions and write a separate review table
   -> cleaver samtools: sort and index the alignment
-  -> junctions.tsv: Splice Girl's five-column input
+  -> junctions.tsv: Splice Girl's five-column Hodge input
+  -> junction_candidates.tsv: unassigned, ambiguous, and same-node evidence
 ```
 
 ## 1. Install and check tools
@@ -140,6 +141,55 @@ The batch publishes a combined `junctions.tsv` and `samples.tsv` only after
 every sample completes. A failure stops the batch, records the failed and
 unstarted samples, and leaves existing completed results for inspection.
 The combined table preserves sample IDs and does not manufacture missing zeros.
+
+Each completed HISAT2 run also writes `junction_candidates.tsv`. It preserves
+unique, anchor-qualified junction observations that the frozen graph mapper
+did not use: events missing from the graph map, ambiguous map assignments, and
+self-loops. `not_in_graph_map` means the intron was not represented by the
+current graph map; it is a candidate for review, not proof of a novel splice
+event. The file is separate from `junctions.tsv`, so these rows do not change
+the established Hodge analysis.
+
+To match candidate intron boundaries to annotated genes, run:
+
+```sh
+python3 scripts/annotate_junction_candidates.py \
+  --candidates preprocessing/runs/SRR36710387/junction_candidates.tsv \
+  --gtf references/gencode_v50/gencode.v50.primary_assembly.annotation.gtf.gz \
+  --output preprocessing/runs/SRR36710387/junction_candidates_annotated.tsv
+```
+
+The output distinguishes unique, ambiguous, cross-gene, and absent exact exon-
+boundary matches. These are coordinate matches, not transcript or fusion
+calls.
+
+For a first exon-locus drawing, pass the annotated candidate table alongside
+the regular junction table:
+
+```sh
+python3 scripts/locus_view.py \
+  --junctions /path/to/run/junctions.tsv \
+  --gene-map /path/to/reference/junction_exon_map_shared_site.tsv \
+  --gtf /path/to/reference/gencode.annotation.gtf.gz \
+  --sample SAMPLE_ID --gene VERSIONED_GENE_ID \
+  --annotated-candidates /path/to/run/junction_candidates_annotated.tsv \
+  --output candidate-locus.svg
+```
+
+Amber arcs are candidate-only evidence and stay outside the Rust Hodge inputs.
+For a cohort-wide descriptive recurrence table after every sample has a
+completed run directory and candidate file, use the same `runs.tsv` sheet as
+`assemble_runs.py`:
+
+```sh
+python3 scripts/summarize_junction_candidates.py \
+  --samples runs.tsv --output-dir candidate_review
+```
+
+This reports how many case and control runs reported each event and the
+support among reporting runs. Missing rows mean below the configured output
+threshold or not observed; they are not imputed as zero and no p-values are
+calculated.
 
 Anchor 8 and minimum support 1 are the
 [thresholds](../docs/threshold_proposal.md) provisionally approved on
