@@ -440,33 +440,35 @@ def draw_svg(
     visible_table_rows = min(len(edges), edge_limit)
     height = int(table_top + 62 + (visible_table_rows + 1) * table_row_height + 90)
 
+    # Keep this figure print-friendly and consistent with a simple academic
+    # paper figure: black ink, gray annotation, no project-brand color palette.
     palette = {
-        "muted": "#756b74",
-        "line": "#d9d3d8",
-        "exon": "#7a3d60",
-        "exon-light": "#ecdce5",
-        "known": "#a72e73",
-        "candidate": "#b26b16",
+        "ink": "#171717",
+        "muted": "#4d4d4d",
+        "line": "#bdbdbd",
+        "exon": "#222222",
+        "exon-light": "#eeeeee",
+        "known": "#222222",
+        "candidate": "#666666",
         "white": "#ffffff",
     }
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-labelledby="title desc">',
         '<title id="title">Splice Girl gene locus view</title>',
         '<desc id="desc">Annotated transcript exons from the supplied GTF and observed splice junction graph edges for one gene and one sample.</desc>',
-        '<style>text{font-family:Arial,Helvetica,sans-serif;fill:#342b33}.title{font-size:26px;font-weight:700}.subtitle{font-size:16px}.section{font-size:18px;font-weight:700}.small{font-size:13px;fill:#756b74}.tiny{font-size:12px}.tablehead{font-size:12px;font-weight:700;fill:#756b74;letter-spacing:.04em}.tabletext{font-size:12px}.exonlabel{font-size:11px;font-weight:700;fill:#fff}.transcript{font-size:12px}.axis{font-size:11px;fill:#756b74}</style>',
-        '<defs><marker id="arrow-known" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L8,4 L0,8 z" fill="#a72e73"/></marker><marker id="arrow-candidate" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L8,4 L0,8 z" fill="#b26b16"/></marker></defs>',
+        '<style>text{font-family:"Times New Roman",Times,serif;fill:#171717}.title{font-size:25px;font-weight:700}.subtitle{font-size:17px}.section{font-size:17px;font-weight:700}.small{font-size:13px;fill:#4d4d4d}.tiny{font-size:12px}.tablehead{font-size:12px;font-weight:700;fill:#171717}.tabletext{font-size:12px}.exonlabel{font-size:11px;font-weight:700;fill:#171717}.transcript{font-size:12px}.axis{font-size:11px;fill:#4d4d4d}</style>',
+        '<defs><marker id="arrow-known" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L8,4 L0,8 z" fill="#222222"/></marker><marker id="arrow-candidate" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L8,4 L0,8 z" fill="#666666"/></marker></defs>',
         f'<rect width="100%" height="100%" fill="{palette["white"]}"/>',
-        svg_text(40, 45, "SPLICE GIRL  /  GENE LOCUS", class_name="title"),
-        svg_text(40, 76, f"{gene_name}  ·  {gene_id}", class_name="subtitle"),
-        svg_text(40, 101, f"Sample {sample_id}  ·  {chromosome}:{coordinate_label(low)}–{coordinate_label(high)}  ·  strand {strand}", class_name="small"),
-        svg_text(40, 130, "Coordinates follow the supplied GTF (1-based, closed); the axis increases left to right.", class_name="small"),
-        svg_text(40, 171, "OBSERVED SPLICE CONNECTIONS", class_name="section"),
+        svg_text(40, 45, f"Gene locus: {gene_name}", class_name="title"),
+        svg_text(40, 76, gene_id, class_name="subtitle"),
+        svg_text(40, 101, f"Sample {sample_id}  |  {chromosome}:{coordinate_label(low)}–{coordinate_label(high)}  |  strand {strand}", class_name="small"),
+        svg_text(40, 130, "Coordinates use the supplied GTF (1-based, closed); the genomic axis increases left to right.", class_name="small"),
+        svg_text(40, 171, "Observed splice junctions", class_name="section"),
         svg_text(40, 194, "Arrow width reflects supporting read alignments.", class_name="small"),
-        svg_text(40, 215, "Candidate-only arcs are coordinate matches for review; they are not included in the Hodge input.", class_name="small"),
         f'<line x1="40" y1="237" x2="58" y2="237" stroke="{palette["known"]}" stroke-width="4"/>',
-        svg_text(66, 241, "edge in supplied GTF map", class_name="small"),
-        f'<line x1="280" y1="237" x2="298" y2="237" stroke="{palette["candidate"]}" stroke-width="4"/>',
-        svg_text(306, 241, "not in map — review source", class_name="small"),
+        svg_text(66, 241, "in supplied GTF map", class_name="small"),
+        f'<line x1="240" y1="237" x2="258" y2="237" stroke="{palette["candidate"]}" stroke-width="2" stroke-dasharray="5 3"/>',
+        svg_text(266, 241, "not in map; review", class_name="small"),
         f'<line x1="{left:.1f}" y1="{arc_baseline:.1f}" x2="{width-right:.1f}" y2="{arc_baseline:.1f}" stroke="{palette["line"]}" stroke-width="1.5"/>',
     ]
 
@@ -491,31 +493,15 @@ def draw_svg(
             f"{len(edge.annotated_introns)} annotated intron interval(s): {introns or 'none'}; "
             f"from {edge.source} to {edge.target}."
         )
+        dash = ' stroke-dasharray="5 3"' if not edge.annotated else ""
         parts.append(
-            f'<path d="{path_d}" fill="none" stroke="{color}" stroke-width="{stroke_width:.2f}" marker-end="url(#{marker})"><title>{html.escape(tooltip)}</title></path>'
+            f'<path d="{path_d}" fill="none" stroke="{color}" stroke-width="{stroke_width:.2f}"{dash} marker-end="url(#{marker})"><title>{html.escape(tooltip)}</title></path>'
         )
-        label_y = control_y + 16
-        parts.append(svg_text((x1 + x2) / 2, label_y, f"{edge.support:g}", class_name="tiny", anchor="middle"))
-
-    # Draw one block per distinct graph node used by the visible edges.
-    node_ids = sorted(
-        {node_id for edge in edges for node_id in (edge.source, edge.target)},
-        key=lambda node_id: parse_node(node_id, "junction table")[1],
-    )
-    node_names = {node_id: f"N{index}" for index, node_id in enumerate(node_ids, 1)}
-    for node_id in node_ids:
-        _, node_start, node_end, _ = parse_node(node_id, "junction table")
-        x, w = xpos(node_start), max(3.0, xpos(node_end) - xpos(node_start))
-        parts.append(
-            f'<rect x="{x:.1f}" y="{arc_baseline-12:.1f}" width="{w:.1f}" height="24" rx="3" fill="{palette["exon-light"]}" stroke="{palette["exon"]}" stroke-width="1.5"><title>{html.escape(node_id)}</title></rect>'
-        )
-        if w > 26:
-            parts.append(svg_text(x + w / 2, arc_baseline + 4, node_names[node_id], class_name="exonlabel", anchor="middle"))
 
     parts.extend(
         [
-            svg_text(40, track_top - 26, "ANNOTATED TRANSCRIPTS", class_name="section"),
-            svg_text(40, track_top - 5, "Exon labels follow each transcript's 5′→3′ order.", class_name="small"),
+            svg_text(40, track_top - 26, "Annotated transcript models", class_name="section"),
+            svg_text(40, track_top - 5, f"Exon labels follow transcript 5′→3′ order; strand {strand}.", class_name="small"),
         ]
     )
     for row_index, transcript in enumerate(shown_transcripts):
@@ -533,7 +519,7 @@ def draw_svg(
                 f"{chromosome}:{coordinate_label(start)}-{coordinate_label(end)} ({strand})"
             )
             parts.append(
-                f'<rect x="{x:.1f}" y="{y-10:.1f}" width="{exon_width:.1f}" height="20" rx="2" fill="{palette["exon"]}" stroke="#5c2845" stroke-width="1"><title>{html.escape(title)}</title></rect>'
+                f'<rect x="{x:.1f}" y="{y-10:.1f}" width="{exon_width:.1f}" height="20" fill="{palette["exon-light"]}" stroke="{palette["exon"]}" stroke-width="1"><title>{html.escape(title)}</title></rect>'
             )
             if exon_width > 24:
                 parts.append(svg_text(x + exon_width / 2, y + 4, f"E{exon_number}", class_name="exonlabel", anchor="middle"))
@@ -562,7 +548,7 @@ def draw_svg(
     row_edges = sorted(edges, key=lambda edge: (-edge.support, edge.source, edge.target))[:edge_limit]
     for index, edge in enumerate(row_edges):
         y = header_y + (index + 1) * table_row_height
-        fill = "#f8f5f7" if index % 2 == 0 else "#ffffff"
+        fill = "#f2f2f2" if index % 2 == 0 else "#ffffff"
         parts.append(f'<rect x="36" y="{y-19}" width="1428" height="25" fill="{fill}"/>')
         status = (
             "candidate only; not in Hodge"
@@ -578,11 +564,9 @@ def draw_svg(
                 intron += f" (+{len(edge.annotated_introns)-1})"
         source = edge.source
         target = edge.target
-        source_label = f"{node_names[source]} ({source})"
-        target_label = f"{node_names[target]} ({target})"
-        label = f"{source_label} → {target_label}"
-        if len(label) > 63:
-            label = f"{node_names[source]} → {node_names[target]}  (hover arc for full node coordinates)"
+        _, source_start, source_end, _ = parse_node(source, "junction table")
+        _, target_start, target_end, _ = parse_node(target, "junction table")
+        label = f"{coordinate_label(source_start)}–{coordinate_label(source_end)} → {coordinate_label(target_start)}–{coordinate_label(target_end)}"
         for x, text in zip(
             columns,
             (f"J{index+1}", label, f"{edge.support:g}", status, intron),
@@ -592,9 +576,10 @@ def draw_svg(
         parts.append(f'<rect x="36" y="{y-19}" width="3" height="25" fill="{color}"/>')
 
     note_y = header_y + (visible_table_rows + 1) * table_row_height + 35
-    parts.append(svg_text(40, note_y, "Interpretation: a junction is a local connection supported by reads; it does not prove a full-length new transcript.", class_name="small"))
-    parts.append(svg_text(40, note_y + 21, "This input contains within-gene junctions. It cannot detect or confirm a gene fusion; use a separately validated fusion caller.", class_name="small"))
-    parts.append(svg_text(40, note_y + 42, "Candidate arcs are separate evidence and are not part of the analyzed Hodge graph.", class_name="small"))
+    parts.append(svg_text(40, note_y, "A read-supported junction is a local exon connection; it does not by itself establish a full-length transcript.", class_name="small"))
+    parts.append(svg_text(40, note_y + 21, "This within-gene view does not detect or confirm gene fusions.", class_name="small"))
+    if any(edge.candidate_only for edge in edges):
+        parts.append(svg_text(40, note_y + 42, "Dashed candidate edges are separate review evidence and are not included in the Hodge input.", class_name="small"))
     if len(transcripts) > transcript_limit:
         parts.append(svg_text(width - 40, track_top - 5, f"Showing {transcript_limit} of {len(transcripts)} annotated transcripts", class_name="small", anchor="end"))
     if all_edge_count > len(edges):
@@ -623,7 +608,7 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--output", required=True, type=Path, help="new SVG output path; existing files are never overwritten")
-    parser.add_argument("--max-transcripts", type=int, default=8, help="maximum transcript tracks to draw (default: 8)")
+    parser.add_argument("--max-transcripts", type=int, default=5, help="maximum transcript tracks to draw (default: 5)")
     parser.add_argument("--max-edges", type=int, default=24, help="maximum junction arcs/table rows to draw (default: 24)")
     parser.add_argument("--min-count", type=float, default=1, help="minimum read support to display (default: 1)")
     args = parser.parse_args()
