@@ -45,6 +45,7 @@ class WavePipelineTests(unittest.TestCase):
             min_free_gb=2.0,
             strandedness="RF",
             skip_cleaning=True,
+            phix_index=None,
             exclude_duplicates=False,
             hydra_slurm=hydra_slurm,
             hydra_cpus=hydra_cpus,
