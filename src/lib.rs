@@ -5,6 +5,7 @@ pub mod annotations;
 pub mod audit;
 pub mod baselines;
 pub mod compare;
+pub mod explain;
 pub mod fdr;
 pub mod graph;
 pub mod hodge;

@@ -79,3 +79,10 @@ If this software contributes to a paper, please cite it and record the version
 or commit used. Run `splice-girl cite` for the supplied citation metadata,
 also shipped as `CITATION.cff`. The paper-citation request is separate from
 the license's attribution requirement.
+
+## Explain a junction pattern
+
+In the development checkout, `explain` attributes a gene's case/control
+cycle-fraction difference to individual junctions, with counts and per-sample
+decomposition figures. It requires a shared directed graph and reports
+descriptive contributions. See [the guide](https://github.com/simransummermalik/TopologicalAnalysisofRNASplicinginEndometriosis/blob/main/docs/junction_explanation.md).

@@ -69,6 +69,7 @@ usage:\n  \
   {program} compare <junctions.tsv> <manifest.tsv> [--output <folder>]\n  \
   {program} report <junctions.tsv> <manifest.tsv> --output <folder>\n  \
   {program} stats <junctions.tsv> <manifest.tsv> --genes <family.tsv> --family <label> --alternative <two-sided|case-greater|case-less> --design independent --min-per-group <n> --output <folder> [--rank-by <absolute-effect|adjusted-p>]\n  \
+  {program} explain <GENE_ID> <shared-junctions.tsv> <manifest.tsv> --output <folder>\n  \
   {program} visualize <SAMPLE_ID> <GENE_ID> <junctions.tsv> <output.svg>\n\n\
   {program} prepare-shared --help\n  \
   {program} sensitivity --help\n  \
@@ -83,6 +84,7 @@ commands:\n  \
   compare     descriptively compare every observed gene across groups\n  \
   report      save comparison tables, an offline report, and graph figures\n  \
   stats       run explicit-family exact permutation tests and BH correction\n  \
+  explain     show which junctions contribute to a group difference\n  \
   visualize   save one sample/gene graph as a browser-ready SVG\n  \
   prepare-shared  prepare common graphs, zeros and eligibility tables\n  \
   sensitivity    run shared-graph scenarios and optional statistics\n  \
@@ -115,6 +117,10 @@ fn command_help(program: &str, name: &str) -> Option<String> {
         "report" => (
             "report <junctions.tsv> <manifest.tsv> --output <new-folder>",
             "Save an offline HTML report, result tables and SVG graph figures. Open report.html in a browser after completion; keep the folder together when sharing.\nThe output folder must not already exist.",
+        ),
+        "explain" => (
+            "explain <GENE_ID> <shared-junctions.tsv> <manifest.tsv> --output <new-folder>",
+            "Attribute a descriptive case/control cycle-fraction difference to junctions, with counts, sample evidence and decomposition figures. Requires the same directed graph in every manifest sample. Open report.html in the output folder.",
         ),
         "visualize" => (
             "visualize <SAMPLE_ID> <GENE_ID> <junctions.tsv> <output.svg>",
@@ -163,6 +169,10 @@ fn run(command: &[String]) -> Result<(), String> {
             return Err(usage(&program));
         }
         return run_start_menu();
+    }
+
+    if first_argument == "explain" {
+        return splice_girl::explain::run_command(&arguments.collect::<Vec<_>>());
     }
 
     if first_argument == "stats" {

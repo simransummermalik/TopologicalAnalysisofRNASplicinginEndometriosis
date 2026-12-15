@@ -14,7 +14,7 @@ include = [
     "/examples/demo/**", "/examples/shared_graph/**",
     "/assets/splice_girl_banner.txt", "/CRATE_README.md", "/CHANGELOG.md",
     "/LICENSE*", "/CITATION.cff", "/docs/data_contract.md", "/docs/math_spec.md",
-    "/docs/shared_graphs.md", "/docs/configuration.md", "/docs/user_acceptance.md",
+    "/docs/junction_explanation.md", "/docs/shared_graphs.md", "/docs/configuration.md", "/docs/user_acceptance.md",
 ]
 
 [dependencies]

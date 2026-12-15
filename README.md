@@ -4,6 +4,8 @@
 
 **Using graphs and Hodge theory to study RNA splicing in endometriosis**
 
+Development feature: [explain which junctions contribute to a group difference](docs/junction_explanation.md), with sample evidence and decomposition graphs.
+
 Splice Girl is a research software project that turns RNA splice-junction data
 into graphs. Those graphs let us ask whether RNA connections are organized
 differently in endometriosis and control endometrial tissue.

@@ -13,22 +13,52 @@ use crate::GroupResult;
 const MIN_PANEL_WIDTH: f64 = 320.0;
 const NODE_WIDTH: f64 = 84.0;
 const NODE_HEIGHT: f64 = 42.0;
-const NODE_Y: f64 = 405.0;
+const NODE_Y: f64 = 390.0;
 const NODE_SPACING: f64 = 130.0;
 const PANEL_PADDING: f64 = 50.0;
 const PANEL_GAP: f64 = 24.0;
 const PANEL_TOP: f64 = 180.0;
-const PANEL_BOTTOM: f64 = 545.0;
 const OUTER_MARGIN: f64 = 48.0;
 
 /// Render one analyzed splice graph as a standalone SVG document.
 pub fn render_svg(result: &GroupResult) -> String {
     let graph = &result.graph;
     let decomposition = &result.decomposition;
-    let graph_span = NODE_SPACING * graph.nodes.len().saturating_sub(1) as f64;
-    let panel_width = MIN_PANEL_WIDTH.max(graph_span + PANEL_PADDING * 2.0);
-    let width = OUTER_MARGIN * 2.0 + panel_width * 3.0 + PANEL_GAP * 2.0;
-    let first_table_row_y = 650.0;
+    // Side-by-side decomposition panels become unreadable for ordinary genes
+    // with several splice sites. Stack larger graphs at a browser-friendly size.
+    let stacked = graph.nodes.len() > 3;
+    let node_spacing = if stacked {
+        (900.0 / graph.nodes.len().saturating_sub(1).max(1) as f64)
+            .min(112.0)
+            .max(52.0)
+    } else {
+        NODE_SPACING
+    };
+    let node_width = NODE_WIDTH.min(node_spacing * 0.72);
+    let graph_span = node_spacing * graph.nodes.len().saturating_sub(1) as f64;
+    let max_lane = assign_arc_lanes(&graph.edges)
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+    let max_arc_height = 96.0 + 18.0 * max_lane as f64;
+    let panel_bottom = (NODE_Y + max_arc_height / 2.0 + 32.0).max(480.0);
+    let panel_height = panel_bottom - PANEL_TOP;
+    let panel_stride = panel_height + 24.0;
+    let panel_width = if stacked {
+        960.0_f64.max(graph_span + node_width + PANEL_PADDING)
+    } else {
+        MIN_PANEL_WIDTH.max(graph_span + PANEL_PADDING * 2.0)
+    };
+    let width = if stacked {
+        OUTER_MARGIN * 2.0 + panel_width
+    } else {
+        OUTER_MARGIN * 2.0 + panel_width * 3.0 + PANEL_GAP * 2.0
+    };
+    let stacked_table_offset = if stacked { panel_stride * 2.0 } else { 0.0 };
+    let table_heading_y = panel_bottom + 32.0 + stacked_table_offset;
+    let table_header_y = table_heading_y + 43.0;
+    let table_rule_y = table_header_y + 8.0;
+    let first_table_row_y = table_heading_y + 65.0;
     let table_row_height = 26.0;
     let table_end_y = first_table_row_y + table_row_height * graph.edges.len() as f64;
     let needs_node_key = graph.nodes.iter().any(|node| node.chars().count() > 12);
@@ -50,11 +80,11 @@ pub fn render_svg(result: &GroupResult) -> String {
 
     let mut svg = String::new();
     svg.push_str(&format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width:.0}" height="{canvas_height:.0}" viewBox="0 0 {width:.0} {canvas_height:.0}" role="img" aria-labelledby="title description">
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width:.0}" height="{canvas_height:.0}" viewBox="0 0 {width:.0} {canvas_height:.0}" preserveAspectRatio="xMinYMin meet" style="max-width:100%;height:auto" role="img" aria-labelledby="title description">
 <title id="title">Splice graph decomposition for sample {} and gene {}</title>
 <desc id="description">Three aligned directed splice graphs show the observed normalized signal, gradient component, and cycle component. Every panel uses the same nodes, edges, direction, edge IDs, and line-width scale.</desc>
 <defs>
-  <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+  <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto">
     <path d="M 0 0 L 10 5 L 0 10 z" fill="#111111"/>
   </marker>
   <style>
@@ -108,29 +138,45 @@ pub fn render_svg(result: &GroupResult) -> String {
         ),
     ];
     for (panel_index, (title, subtitle, values)) in panels.into_iter().enumerate() {
+        if stacked {
+            svg.push_str(&format!(
+                "<g transform=\"translate(0,{:.1})\">\n",
+                panel_index as f64 * panel_stride
+            ));
+        }
         render_panel(
             &mut svg,
             result,
-            panel_index,
+            if stacked { 0 } else { panel_index },
             panel_width,
+            node_spacing,
+            node_width,
+            panel_bottom,
             title,
             subtitle,
             values,
             component_scale,
         );
+        if stacked {
+            svg.push_str("</g>\n");
+        }
     }
 
     svg.push_str(&format!(
-        r##"<text class="serif" x="48" y="585" font-size="17" font-weight="700" fill="#111111">Junction values (same edge order in every panel)</text>
-<line x1="48" y1="601" x2="{table_end:.1}" y2="601" stroke="#111111" stroke-width="1"/>
-<text class="serif" x="60" y="628" font-size="12" font-weight="700" fill="#111111">ID</text>
-<text class="serif" x="112" y="628" font-size="12" font-weight="700" fill="#111111">Junction</text>
-<text class="serif" x="{support_x:.1}" y="628" font-size="12" font-weight="700" fill="#111111">Read support</text>
-<text class="serif" x="{signal_x:.1}" y="628" font-size="12" font-weight="700" fill="#111111">Observed F</text>
-<text class="serif" x="{gradient_x:.1}" y="628" font-size="12" font-weight="700" fill="#111111">Gradient F_grad</text>
-<text class="serif" x="{cycle_x:.1}" y="628" font-size="12" font-weight="700" fill="#111111">Cycle F_cycle</text>
-<line x1="48" y1="636" x2="{table_end:.1}" y2="636" stroke="#777777" stroke-width="0.7"/>
+        r##"<text class="serif" x="48" y="{table_heading_y:.1}" font-size="17" font-weight="700" fill="#111111">Junction values (same edge order in every panel)</text>
+<line x1="48" y1="{heading_rule_y:.1}" x2="{table_end:.1}" y2="{heading_rule_y:.1}" stroke="#111111" stroke-width="1"/>
+<text class="serif" x="60" y="{table_header_y:.1}" font-size="12" font-weight="700" fill="#111111">ID</text>
+<text class="serif" x="112" y="{table_header_y:.1}" font-size="12" font-weight="700" fill="#111111">Junction</text>
+<text class="serif" x="{support_x:.1}" y="{table_header_y:.1}" font-size="12" font-weight="700" fill="#111111">Read support</text>
+<text class="serif" x="{signal_x:.1}" y="{table_header_y:.1}" font-size="12" font-weight="700" fill="#111111">Observed F</text>
+<text class="serif" x="{gradient_x:.1}" y="{table_header_y:.1}" font-size="12" font-weight="700" fill="#111111">Gradient F_grad</text>
+<text class="serif" x="{cycle_x:.1}" y="{table_header_y:.1}" font-size="12" font-weight="700" fill="#111111">Cycle F_cycle</text>
+<line x1="48" y1="{table_rule_y:.1}" x2="{table_end:.1}" y2="{table_rule_y:.1}" stroke="#777777" stroke-width="0.7"/>
 "##,
+        table_heading_y = table_heading_y,
+        heading_rule_y = table_heading_y + 16.0,
+        table_header_y = table_header_y,
+        table_rule_y = table_rule_y,
         table_end = width - OUTER_MARGIN,
         support_x = width * 0.39,
         signal_x = width * 0.55,
@@ -196,6 +242,9 @@ fn render_panel(
     result: &GroupResult,
     panel_index: usize,
     panel_width: f64,
+    node_spacing: f64,
+    node_width: f64,
+    panel_bottom: f64,
     title: &str,
     subtitle: &str,
     values: &[f64],
@@ -203,7 +252,7 @@ fn render_panel(
 ) {
     let graph = &result.graph;
     let panel_x = OUTER_MARGIN + panel_index as f64 * (panel_width + PANEL_GAP);
-    let panel_height = PANEL_BOTTOM - PANEL_TOP;
+    let panel_height = panel_bottom - PANEL_TOP;
     svg.push_str(&format!(
         r##"<g aria-label="{title}">
 <rect x="{panel_x:.1}" y="{PANEL_TOP:.1}" width="{panel_width:.1}" height="{panel_height:.1}" fill="#ffffff" stroke="#777777" stroke-width="0.8"/>
@@ -216,21 +265,37 @@ fn render_panel(
     ));
 
     // Draw the same edges in the same order and positions in every panel.
+    let lanes = assign_arc_lanes(&graph.edges);
     for (index, edge) in graph.edges.iter().enumerate() {
-        let from_x = panel_node_x(panel_x, panel_width, graph.nodes.len(), edge.from);
-        let to_x = panel_node_x(panel_x, panel_width, graph.nodes.len(), edge.to);
+        let from_x = panel_node_x(
+            panel_x,
+            panel_width,
+            graph.nodes.len(),
+            edge.from,
+            node_spacing,
+        );
+        let to_x = panel_node_x(
+            panel_x,
+            panel_width,
+            graph.nodes.len(),
+            edge.to,
+            node_spacing,
+        );
         let direction = if to_x >= from_x { 1.0 } else { -1.0 };
-        let start_x = from_x + direction * NODE_WIDTH / 2.0;
-        let end_x = to_x - direction * NODE_WIDTH / 2.0;
+        let start_x = from_x + direction * node_width / 2.0;
+        let end_x = to_x - direction * node_width / 2.0;
         let midpoint_x = (start_x + end_x) / 2.0;
-        let span = edge.from.abs_diff(edge.to).max(1) as f64;
-        let arc_height = (60.0 + 18.0 * span).min(115.0);
+        let arc_height = 96.0 + 18.0 * lanes[index] as f64;
         let control_y = if direction > 0.0 {
             NODE_Y - arc_height
         } else {
             NODE_Y + arc_height
         };
-        let label_y = control_y + if direction > 0.0 { 18.0 } else { -8.0 };
+        let label_y = if direction > 0.0 {
+            NODE_Y - arc_height / 2.0 - 8.0
+        } else {
+            NODE_Y + arc_height / 2.0 + 18.0
+        };
         let value = values[index];
         let relative_size = (value.abs() / component_scale).sqrt();
         let stroke_width = if value.abs() <= f64::EPSILON {
@@ -239,28 +304,32 @@ fn render_panel(
             1.0 + 3.0 * relative_size
         };
         let dash = if value < -f64::EPSILON { "7 5" } else { "none" };
-        let label = format!("J{} {value:+.3}", index + 1);
+        let label = format!("J{}", index + 1);
+        let from = node_label(&graph.nodes, edge.from);
+        let to = node_label(&graph.nodes, edge.to);
+        let detail = format!(
+            "J{} {value:+.3}: {from} to {to}; support {}",
+            index + 1,
+            format_count(edge.count)
+        );
 
         svg.push_str(&format!(
-            r##"<path d="M {start_x:.1} {NODE_Y:.1} Q {midpoint_x:.1} {control_y:.1} {end_x:.1} {NODE_Y:.1}" fill="none" stroke="#111111" stroke-width="{stroke_width:.2}" stroke-dasharray="{dash}" stroke-linecap="round" marker-end="url(#arrow)"/>
-<rect x="{badge_x:.1}" y="{badge_y:.1}" width="74" height="19" fill="#ffffff" stroke="#999999" stroke-width="0.6"/>
-<text class="mono" x="{midpoint_x:.1}" y="{badge_text_y:.1}" text-anchor="middle" font-size="10" fill="#111111">{label}</text>
+            r##"<path d="M {start_x:.1} {NODE_Y:.1} Q {midpoint_x:.1} {control_y:.1} {end_x:.1} {NODE_Y:.1}" fill="none" stroke="#111111" stroke-width="{stroke_width:.2}" stroke-dasharray="{dash}" stroke-linecap="round" marker-end="url(#arrow)"><title>{detail}</title></path>
+<text class="mono" x="{midpoint_x:.1}" y="{label_y:.1}" text-anchor="middle" font-size="10" fill="#111111" paint-order="stroke" stroke="#ffffff" stroke-width="3">{label}</text>
 "##,
-            badge_x = midpoint_x - 37.0,
-            badge_y = label_y - 13.0,
-            badge_text_y = label_y,
             label = xml_escape(&label),
+            detail = xml_escape(&detail),
         ));
     }
 
     for (index, node) in graph.nodes.iter().enumerate() {
-        let x = panel_node_x(panel_x, panel_width, graph.nodes.len(), index);
+        let x = panel_node_x(panel_x, panel_width, graph.nodes.len(), index, node_spacing);
         let display = node_label(&graph.nodes, index);
         svg.push_str(&format!(
-            r##"<rect x="{left:.1}" y="{top:.1}" width="{NODE_WIDTH:.1}" height="{NODE_HEIGHT:.1}" fill="#ffffff" stroke="#111111" stroke-width="1.2"/>
+            r##"<rect x="{left:.1}" y="{top:.1}" width="{node_width:.1}" height="{NODE_HEIGHT:.1}" fill="#ffffff" stroke="#111111" stroke-width="1.2"/>
 <text class="serif" x="{x:.1}" y="{text_y:.1}" text-anchor="middle" font-size="13" fill="#111111">{display}<title>{full}</title></text>
 "##,
-            left = x - NODE_WIDTH / 2.0,
+            left = x - node_width / 2.0,
             top = NODE_Y - NODE_HEIGHT / 2.0,
             text_y = NODE_Y + 5.0,
             display = xml_escape(&display),
@@ -291,9 +360,39 @@ pub fn write_svg(path: &Path, result: &GroupResult) -> Result<(), String> {
         .map_err(|error| format!("could not write {}: {error}", path.display()))
 }
 
-fn panel_node_x(panel_x: f64, panel_width: f64, node_count: usize, index: usize) -> f64 {
-    let graph_span = NODE_SPACING * node_count.saturating_sub(1) as f64;
-    panel_x + (panel_width - graph_span) / 2.0 + index as f64 * NODE_SPACING
+fn panel_node_x(
+    panel_x: f64,
+    panel_width: f64,
+    node_count: usize,
+    index: usize,
+    node_spacing: f64,
+) -> f64 {
+    let graph_span = node_spacing * node_count.saturating_sub(1) as f64;
+    panel_x + (panel_width - graph_span) / 2.0 + index as f64 * node_spacing
+}
+
+/// Separate overlapping arcs onto nearby lanes, while adjacent edges in a
+/// simple path can share a lane. Reverse edges occupy lanes below the nodes.
+fn assign_arc_lanes(edges: &[crate::graph::Edge]) -> Vec<usize> {
+    let mut lanes: [Vec<Vec<(usize, usize)>>; 2] = [Vec::new(), Vec::new()];
+    let mut assigned = Vec::with_capacity(edges.len());
+    for edge in edges {
+        let side = usize::from(edge.to < edge.from);
+        let interval = (edge.from.min(edge.to), edge.from.max(edge.to));
+        let lane_index = lanes[side]
+            .iter()
+            .position(|lane| {
+                lane.iter()
+                    .all(|&(start, end)| interval.0 >= end || interval.1 <= start)
+            })
+            .unwrap_or_else(|| {
+                lanes[side].push(Vec::new());
+                lanes[side].len() - 1
+            });
+        lanes[side][lane_index].push(interval);
+        assigned.push(lane_index);
+    }
+    assigned
 }
 
 fn format_count(count: f64) -> String {

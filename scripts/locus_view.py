@@ -453,11 +453,11 @@ def draw_svg(
         "white": "#ffffff",
     }
     parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-labelledby="title desc">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" preserveAspectRatio="xMinYMin meet" style="max-width:100%;height:auto" role="img" aria-labelledby="title desc">',
         '<title id="title">Splice Girl gene locus view</title>',
         '<desc id="desc">Annotated transcript exons from the supplied GTF and observed splice junction graph edges for one gene and one sample.</desc>',
         '<style>text{font-family:"Times New Roman",Times,serif;fill:#171717}.title{font-size:25px;font-weight:700}.subtitle{font-size:17px}.section{font-size:17px;font-weight:700}.small{font-size:13px;fill:#4d4d4d}.tiny{font-size:12px}.tablehead{font-size:12px;font-weight:700;fill:#171717}.tabletext{font-size:12px}.exonlabel{font-size:11px;font-weight:700;fill:#171717}.transcript{font-size:12px}.axis{font-size:11px;fill:#4d4d4d}</style>',
-        '<defs><marker id="arrow-known" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L8,4 L0,8 z" fill="#222222"/></marker><marker id="arrow-candidate" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L8,4 L0,8 z" fill="#666666"/></marker></defs>',
+        '<defs><marker id="arrow-known" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L7,3.5 L0,7 z" fill="#222222"/></marker><marker id="arrow-candidate" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L7,3.5 L0,7 z" fill="#666666"/></marker></defs>',
         f'<rect width="100%" height="100%" fill="{palette["white"]}"/>',
         svg_text(40, 45, f"Gene locus: {gene_name}", class_name="title"),
         svg_text(40, 76, gene_id, class_name="subtitle"),
@@ -478,7 +478,7 @@ def draw_svg(
         control_y = arc_baseline - lift
         color = palette["known"] if edge.annotated else palette["candidate"]
         marker = "arrow-known" if edge.annotated else "arrow-candidate"
-        stroke_width = 1.5 + 4.5 * math.sqrt(edge.support / max_support)
+        stroke_width = 1.0 + 2.5 * math.sqrt(edge.support / max_support)
         if abs(x2 - x1) < 1:
             path_d = f"M{x1:.1f},{arc_baseline:.1f} C{x1+35:.1f},{control_y:.1f} {x1-35:.1f},{control_y:.1f} {x2:.1f},{arc_baseline:.1f}"
         else:
@@ -509,9 +509,19 @@ def draw_svg(
         transcript_label = transcript.transcript_id
         if len(transcript_label) > 31:
             transcript_label = transcript_label[:28] + "…"
-        support_text = " · observed" if transcript.observed_support > 0 else " · annotation"
+        support_text = " · junction overlap" if transcript.observed_support > 0 else " · annotation"
         parts.append(svg_text(left - 12, y + 4, transcript_label + support_text, class_name="transcript", anchor="end"))
         exons = sorted(transcript.exons, reverse=(transcript.strand == "-"))
+        # A transcript is a path through exons. Draw the intron connectors
+        # first so the exon boxes sit cleanly on top of the line.
+        for (start_a, end_a), (start_b, end_b) in zip(exons, exons[1:]):
+            if transcript.strand == "+":
+                connector_start, connector_end = xpos(end_a), xpos(start_b)
+            else:
+                connector_start, connector_end = xpos(start_a), xpos(end_b)
+            parts.append(
+                f'<line x1="{connector_start:.1f}" y1="{y:.1f}" x2="{connector_end:.1f}" y2="{y:.1f}" stroke="{palette["muted"]}" stroke-width="1"/>'
+            )
         for exon_number, (start, end) in enumerate(exons, start=1):
             x, exon_width = xpos(start), max(3.0, xpos(end) - xpos(start))
             title = (
